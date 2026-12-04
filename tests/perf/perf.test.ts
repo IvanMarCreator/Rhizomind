@@ -33,7 +33,7 @@ import { applicationPath, startApp, type Session } from '../e2e/driver.ts';
 import { openFromTree, showView } from '../e2e/kt1.ts';
 import { saveScreenshot } from '../e2e/screenshot.ts';
 import { openFromManager, type TreeOpen } from './open-window.ts';
-import { armProbe, collectProbe, finishProbe } from './probe.ts';
+import { activeBacklink, armProbe, collectProbe, diagnoseBacklink, finishProbe } from './probe.ts';
 import { median, ms, nth, renderTable, summarize, type Measured } from './stats.ts';
 import { LONG_LINES, LONG_MARKER, LONG_TITLE, NOTES, SEED, prepareVault, removeVault, type PerfVault } from './vault.ts';
 
@@ -80,7 +80,11 @@ async function openNote(browser: WebdriverIO.Browser, query: string, title: stri
 
 /** Каретка: конец, начало или середина длинной заметки (строка без ссылок, в конце строки). */
 async function placeCaret(browser: WebdriverIO.Browser, where: 'конец' | 'начало' | 'середина'): Promise<void> {
-  await browser.$('.cm-content').click();
+  // Геометрический центр полотна может оказаться кнопкой встраивания.
+  await browser.execute(() => {
+    if (document.querySelector('dialog[open], [aria-modal="true"]')) throw new Error('Перед набором открыт диалог');
+    document.querySelector<HTMLElement>('.cm-content[contenteditable="true"]')?.focus({ preventScroll: true });
+  });
   if (where === 'конец') await browser.keys(['Control', 'End']);
   else if (where === 'начало') await browser.keys(['Control', 'Home']);
   else {
@@ -99,7 +103,7 @@ async function placeCaret(browser: WebdriverIO.Browser, where: 'конец' | '�
       const box = { top: Math.max(rect.top, 0), bottom: Math.min(rect.bottom, window.innerHeight) };
       const centre = (box.top + box.bottom) / 2;
       const lines = [...document.querySelectorAll<HTMLElement>('.cm-line')]
-        .map((line) => ({ rect: line.getBoundingClientRect(), text: line.textContent ?? '', links: line.querySelector('a, [class*="link"]') }))
+        .map((line) => ({ rect: line.getBoundingClientRect(), text: line.textContent ?? '', links: line.querySelector('a, button, [class*="link"], [contenteditable="false"]') }))
         .filter(({ rect, text, links }) => rect.top > box.top && rect.bottom < box.bottom && text.length > 10 && !links && !/[[\]()<>`#*_|]|http/.test(text))
         .sort((a, b) => Math.abs(a.rect.top - centre) - Math.abs(b.rect.top - centre));
       const line = lines[0];
@@ -109,6 +113,8 @@ async function placeCaret(browser: WebdriverIO.Browser, where: 'конец' | '�
     await browser.action('pointer').move({ x: point.x, y: point.y, origin: 'viewport' }).down().up().perform();
     await browser.keys('End');
   }
+  const editing = await browser.execute(() => document.activeElement?.matches('.cm-content[contenteditable="true"]') === true);
+  expect(editing, `Каретка вне редактора: ${where}`).toBe(true);
 }
 
 describe(`С9.5: хранилище из ${NOTES} заметок`, () => {
@@ -295,10 +301,15 @@ describe(`С9.5: хранилище из ${NOTES} заметок`, () => {
     const b = await vaultSession();
     const file = path.join(vault.root, `${vault.fixture.hub}.md`);
     const original = readFileSync(file);
-    const link = `.backlinks button.note[aria-label="Открыть «${vault.fixture.hub}»"]`;
+    const addedLink = `\n[[${LONG_TITLE}]]\n`;
+    const withLink = Buffer.concat([original, Buffer.from(addedLink)]);
+    const source = vault.fixture.hub;
+    const state = () => b.execute(activeBacklink, LONG_TITLE, source);
     await openFromTree(b, LONG_TITLE);
     await showView(b, 'Обратные ссылки');
-    expect(await b.$(link).isExisting()).toBe(false);
+    await b.waitUntil(async () => await state() === 'absent', {
+      timeout: 30_000, timeoutMsg: 'Панель открытой длинной заметки не показала «Нет обратных ссылок» до начала набора',
+    });
     const repeats: number[][] = [];
     let linked = false;
     try {
@@ -306,26 +317,36 @@ describe(`С9.5: хранилище из ${NOTES} заметок`, () => {
         const latencies: number[] = [];
         for (const where of ['конец', 'начало', 'середина'] as const) {
           await placeCaret(b, where);
+          expect(await state()).toBe(linked ? 'present' : 'absent');
           await armProbe(b, 'editor');
           linked = !linked;
+          const expected = linked ? 'present' : 'absent';
           let observed = false;
           let minimumKeys = SINGLE_KEYS;
           let samples: number[] = [];
           const started = performance.now();
           for (let i = 0; i < minimumKeys || !observed; i++) {
-            if (performance.now() - started > 30_000) throw new Error(`Индекс не обновил обратные ссылки во время набора: ${where}`);
+            if (performance.now() - started > 30_000) {
+              const disk = readFileSync(file);
+              const onDisk = disk.equals(original) ? 'исходный' : disk.equals(withLink) ? 'с добавленной ссылкой' : 'другие байты';
+              const detail = await b.execute(diagnoseBacklink, LONG_TITLE, source);
+              throw new Error(`Индекс не обновил обратные ссылки во время набора: повтор ${r + 1}, ${where}, ` +
+                `источник «${source}», ожидалось ${expected}, файл ${onDisk}, нажатий ${i}; ${detail}`);
+            }
             await b.keys(TYPED.charAt(i % TYPED.length));
             samples = await collectProbe(b, i + 1);
             if (i === 0) {
-              if (linked) appendFileSync(file, `\n[[${LONG_TITLE}]]\n`);
+              if (linked) appendFileSync(file, addedLink);
               else writeFileSync(file, original);
             }
-            if (!observed && await b.$(link).isExisting() === linked) {
+            if (!observed && await state() === expected) {
               observed = true;
               minimumKeys = Math.max(minimumKeys, i + 2);
             }
           }
           await finishProbe(b);
+          expect(await state()).toBe(expected);
+          expect(readFileSync(file).equals(linked ? withLink : original)).toBe(true);
           // Та же длина серии, что в С9.5. Обновление панели произошло в ходе
           // измеряемой серии, в том числе если наблюдателю понадобилось >20 клавиш.
           latencies.push(...samples.slice(-SINGLE_KEYS));
