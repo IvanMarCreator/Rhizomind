@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EditorView } from '@codemirror/view';
 import { atParagraphEnd, middleParagraphs, selectMiddleParagraph } from './middle-caret.ts';
 
 afterEach(() => {
@@ -16,36 +17,33 @@ describe('позиция набора в середине длинной зам�
     lines[51] = '2. Продолжение списка';
     lines[70] = 'Обычный текст за пределами середины.';
     expect(middleParagraphs(lines.join('\n') + '\n')).toEqual({
-      total: 100,
+      total: 100, documentLines: 101,
       anchors: [['Важный абзац в середине.', 50], ['Обычный текст за пределами середины.', 71]],
     });
   });
 
-  it('пропускает экран с виджетом и уточняет прокрутку по номеру сместившейся строки', async () => {
-    document.body.innerHTML = '<section style="overflow-y: auto"><div class="cm-content" contenteditable="true"><div class="cm-line"></div></div></section>';
-    const scroller = document.querySelector('section');
-    const row = document.querySelector('.cm-line');
-    if (!scroller || !row) throw new Error('нет редактора');
-    vi.stubGlobal('requestAnimationFrame', (done: FrameRequestCallback) => queueMicrotask(() => done(0)));
-    const moves: number[] = [];
-    Object.defineProperties(scroller, {
-      clientHeight: { value: 100 },
-      scrollHeight: { get: () => moves.length ? 3000 : 2000 },
-      scrollTop: {
-        get: () => moves.at(-1) ?? 0,
-        set: (at: number) => {
-          moves.push(at);
-          if (moves.length === 1) row.innerHTML = '<button>Открыть вложение</button>';
-          else row.textContent = at < 1500 ? 'Строка до середины' : 'Абзац в центре';
-        },
-      },
-    });
-    const target = await selectMiddleParagraph({
-      total: 100, anchors: [['Открыть вложение', 50], ['Строка до середины', 15], ['Абзац в центре', 51]],
-    });
-    expect(moves).toEqual([950, 1000, 2015]);
-    expect(target).toBe('Абзац в центре');
-    expect(atParagraphEnd(target)).toBe(true);
+  it('выбирает точную исходную строку вне видимой области, даже после набора в предыдущем абзаце', async () => {
+    const lines = Array<string>(5000).fill('Повторяющийся абзац.');
+    lines[2499] = 'Первый обычный абзац.';
+    lines[2500] = 'Следующий обычный абзац.';
+    const original = lines.join('\n') + '\n';
+    const places = middleParagraphs(original);
+    const view = new EditorView({ parent: document.body, doc: original });
+    try {
+      expect(view.contentDOM.textContent).not.toContain(lines[2499]);
+      // С9.5 до выбора середины печатает в конце, после последнего перевода строки.
+      view.dispatch({ changes: { from: view.state.doc.length, insert: 'конец' } });
+      expect(await selectMiddleParagraph(places)).toBe(lines[2499]);
+      expect(view.state.selection.main.head).toBe(view.state.doc.line(2500).to);
+      expect(view.state.doc.toString()).toBe(original + 'конец');
+      view.dispatch(view.state.replaceSelection('уже набрано'));
+      const edited = view.state.doc.toString();
+      expect(await selectMiddleParagraph(places)).toBe(lines[2500]);
+      expect(view.state.selection.main.head).toBe(view.state.doc.line(2501).to);
+      expect(view.state.doc.toString()).toBe(edited);
+    } finally {
+      view.destroy();
+    }
   });
 
   it('проверяет конец выбранного абзаца по настоящему выделению редактора', () => {
