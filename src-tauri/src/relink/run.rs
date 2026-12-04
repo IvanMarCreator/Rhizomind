@@ -269,6 +269,7 @@ fn execute(
     // Журнал с диска недоверенный: доделка и все проверки хэшей идут по очереди.
     let parallel = cfg!(windows) && started.is_none() && total >= 16;
     let mut jobs = todo.iter().copied().enumerate().peekable();
+    let mut group = Vec::with_capacity(MAX_PARALLEL_WRITES);
     while let Some((done, i)) = jobs.next() {
         progress(done, total);
         let note = &notes[i];
@@ -286,22 +287,35 @@ fn execute(
                 Resumed::Proceed => {}
             }
         }
-        let peer = jobs
-            .peek()
-            .copied()
-            .filter(|&(_, j)| parallel && independent_names(&note.path, &notes[j].path));
-        if let Some((next_done, j)) = peer {
+        group.clear();
+        group.push((done, i));
+        while parallel && group.len() < MAX_PARALLEL_WRITES {
+            let Some(&(next_done, next)) = jobs.peek() else {
+                break;
+            };
+            if !group
+                .iter()
+                .all(|&(_, previous)| independent_names(&notes[previous].path, &notes[next].path))
+            {
+                break;
+            }
             jobs.next();
-            let [first, second] = write_pair(i, j, limit, &rebuild);
-            if !record(report, writer, i, note, first) {
+            group.push((next_done, next));
+        }
+        if group.len() == 1 {
+            if !record(report, writer, i, note, rebuild(i, limit)) {
                 return false;
             }
-            progress(next_done, total);
-            if !record(report, writer, j, &notes[j], second) {
+            continue;
+        }
+        let results = write_group(&group, limit, &rebuild);
+        for (&(position, number), result) in group.iter().zip(results) {
+            if position != done {
+                progress(position, total);
+            }
+            if !record(report, writer, number, &notes[number], result) {
                 return false;
             }
-        } else if !record(report, writer, i, note, rebuild(i, limit)) {
-            return false;
         }
     }
     progress(total, total);
@@ -319,35 +333,49 @@ fn independent_names(a: &VaultPath, b: &VaultPath) -> bool {
     }
 }
 
-// Одновременно на диске работают максимум с двумя заметками. Дополнительный
-// поток читает лишь небольшой исходник; если он больше, обычная попытка с
-// настройкой пользователя начинается после завершения предыдущей записи.
+const MAX_PARALLEL_WRITES: usize = 4;
 const PEER_SOURCE_LIMIT: u64 = 64 * 1024;
 
-fn write_pair(
-    i: usize,
-    j: usize,
+/// Основная заметка использует предел редактора. Дополнительные исходники
+/// вместе ограничены 64 КиБ. Если один из них оказался больше либо поток
+/// не удалось создать, обычная попытка идёт после завершения всей группы.
+fn write_group(
+    group: &[(usize, usize)],
     limit: u64,
     rebuild: &(impl Fn(usize, u64) -> WriteResult + Sync),
-) -> [WriteResult; 2] {
-    std::thread::scope(|scope| {
-        let peer = std::thread::Builder::new()
-            .spawn_scoped(scope, || rebuild(j, limit.min(PEER_SOURCE_LIMIT)));
-        let first = rebuild(i, limit);
-        let second = match peer {
-            Ok(handle) => match handle
-                .join()
-                .unwrap_or_else(|err| std::panic::resume_unwind(err))
-            {
-                Err(RelinkFailureReason::TooLarge) if limit > PEER_SOURCE_LIMIT => {
-                    rebuild(j, limit)
-                }
-                result => result,
-            },
-            Err(_) => rebuild(j, limit),
+) -> Vec<WriteResult> {
+    let peers = &group[1..];
+    let peer_limit = limit.min(PEER_SOURCE_LIMIT / peers.len() as u64);
+    let (first, attempts) = std::thread::scope(|scope| {
+        let handles: Vec<_> = peers
+            .iter()
+            .map(|&(_, i)| {
+                std::thread::Builder::new().spawn_scoped(scope, move || rebuild(i, peer_limit))
+            })
+            .collect();
+        let first = rebuild(group[0].1, limit);
+        let attempts: Vec<_> = handles
+            .into_iter()
+            .map(|handle| {
+                handle.ok().map(|thread| {
+                    thread
+                        .join()
+                        .unwrap_or_else(|err| std::panic::resume_unwind(err))
+                })
+            })
+            .collect();
+        (first, attempts)
+    });
+    let mut results = vec![first];
+    for (&(_, i), attempt) in peers.iter().zip(attempts) {
+        let result = match attempt {
+            Some(Err(RelinkFailureReason::TooLarge)) if peer_limit < limit => rebuild(i, limit),
+            Some(result) => result,
+            None => rebuild(i, limit),
         };
-        [first, second]
-    })
+        results.push(result);
+    }
+    results
 }
 
 fn record(
@@ -389,7 +417,7 @@ thread_local! {
 }
 
 /// Тестовый шов: выполнение «падает» (выходит, не удаляя журнал) до отметки «готова»
-/// у `n`-й записи плана. Вторая заметка пары уже могла быть заменена.
+/// у `n`-й записи плана. Остальные заметки группы уже могли быть заменены.
 #[cfg(test)]
 pub(crate) fn crash_after(n: usize) {
     CRASH_AFTER.with(|cell| cell.set(Some(n)));
