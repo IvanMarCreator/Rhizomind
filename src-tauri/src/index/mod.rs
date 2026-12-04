@@ -50,7 +50,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use build::read_document;
+pub(crate) use build::{read_current_document, read_document};
 pub use build::{read_entry, rebuild};
 pub use memory::VaultIndex;
 
