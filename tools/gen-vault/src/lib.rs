@@ -167,15 +167,11 @@ pub fn generate(out: &Path, cfg: &Config) -> io::Result<Manifest> {
 
     // Даты создания — после записи: файлы пишутся в несколько потоков и
     // раундами, порядок генерации с ними не совпадает (Р18).
-    let mut created = BTreeMap::new();
-    for (idx, _) in &tag_log.occurrences {
-        if !created.contains_key(idx) {
-            created.insert(*idx, created_time(&out.join(layout.note_path(*idx)))?);
-        }
-    }
-    Ok(build_manifest(
-        &layout, cfg, &links, &tag_log, &created, counts,
-    ))
+    let tags = tag_stats(&tag_log, |idx| {
+        let path = layout.note_path(idx);
+        Ok((created_time(&out.join(&path))?, path))
+    })?;
+    Ok(build_manifest(&layout, cfg, &links, &tag_log, tags, counts))
 }
 
 /// Дата создания файла; где ФС её не хранит — время изменения.
@@ -238,7 +234,7 @@ fn build_manifest(
     cfg: &Config,
     links: &links::Links,
     tag_log: &tags::TagLog,
-    created: &BTreeMap<usize, SystemTime>,
+    tags: Vec<TagInfo>,
     eol: EolCounts,
 ) -> Manifest {
     let paths = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -297,7 +293,7 @@ fn build_manifest(
         },
         links: link_stats(links),
         expected_links: expected_links(l, links),
-        tags: tag_stats(l, tag_log, created),
+        tags,
         expected_tags: expected_tags(l, tag_log),
         hub: hub(l, links),
         folder_1000: big_folder(l, links),
@@ -432,10 +428,9 @@ fn encoding_samples(l: &layout::Layout, cfg: &Config, big_bytes: u64) -> Encodin
 }
 
 fn tag_stats(
-    l: &layout::Layout,
     log: &tags::TagLog,
-    created: &BTreeMap<usize, SystemTime>,
-) -> Vec<TagInfo> {
+    mut creation_order: impl FnMut(usize) -> io::Result<(SystemTime, String)>,
+) -> io::Result<Vec<TagInfo>> {
     // Ключ → заметки, написания (NFC) с числом вхождений, вхождения по порядку файла.
     let mut by_key: BTreeMap<String, (BTreeSet<usize>, BTreeMap<String, usize>)> = BTreeMap::new();
     let nfc: Vec<String> = log
@@ -448,13 +443,7 @@ fn tag_stats(
         e.0.insert(*idx);
         *e.1.entry(spelling.clone()).or_default() += 1;
     }
-    // Заметки от самой старой: дата создания, при равных — путь.
-    let mut order: Vec<(SystemTime, String, usize)> = created
-        .iter()
-        .map(|(&i, &t)| (t, l.note_path(i), i))
-        .collect();
-    order.sort();
-    let rank: BTreeMap<usize, usize> = order.iter().enumerate().map(|(r, x)| (x.2, r)).collect();
+    let mut created = BTreeMap::new();
     by_key
         .into_iter()
         .map(|(key, (notes, spellings))| {
@@ -467,22 +456,30 @@ fn tag_stats(
             let display = if top.len() == 1 {
                 top[0].clone()
             } else {
-                // Первое вхождение равного по максимуму написания в самой старой заметке.
-                log.occurrences
+                // При ничьей нужны даты только файлов с одним из лидирующих написаний.
+                // При равных датах сравнивается путь, внутри одной заметки остаётся первое вхождение.
+                let mut oldest = None;
+                for ((idx, _), spelling) in log
+                    .occurrences
                     .iter()
                     .zip(&nfc)
-                    .enumerate()
-                    .filter(|(_, (_, s))| top.contains(s))
-                    .min_by_key(|(pos, ((idx, _), _))| (rank[idx], *pos))
-                    .map(|(_, (_, s))| s.clone())
-                    .unwrap()
+                    .filter(|(_, s)| top.contains(s))
+                {
+                    if let std::collections::btree_map::Entry::Vacant(entry) = created.entry(*idx) {
+                        entry.insert(creation_order(*idx)?);
+                    }
+                    if oldest.is_none_or(|(other, _)| created[idx] < created[&other]) {
+                        oldest = Some((*idx, spelling));
+                    }
+                }
+                oldest.unwrap().1.clone()
             };
-            TagInfo {
+            Ok(TagInfo {
                 key,
                 notes: notes.len(),
                 spellings,
                 display,
-            }
+            })
         })
         .collect()
 }
@@ -551,4 +548,49 @@ fn big_folder(l: &layout::Layout, links: &links::Links) -> Option<BigFolder> {
         incoming_with_folder_name: with_name,
         internal_links: internal,
     })
+}
+
+#[cfg(test)]
+mod tag_order_tests {
+    use super::*;
+
+    #[test]
+    fn only_notes_tied_for_display_need_their_creation_time() {
+        let mut log = tags::TagLog::default();
+        log.occurrences.extend(
+            [
+                (0, "solo"),
+                (1, "TAG"),
+                (2, "tag"),
+                (1, "tag"),
+                (2, "TAG"),
+                (3, "Tag"),
+            ]
+            .into_iter()
+            .map(|(idx, s)| (idx, s.to_owned())),
+        );
+        for (age_of_second, expected) in [(1, "TAG"), (0, "tag")] {
+            let mut reads = Vec::new();
+            let tags = tag_stats(&log, |idx| {
+                reads.push(idx);
+                match idx {
+                    1 => Ok((SystemTime::UNIX_EPOCH, "Я.md".to_owned())),
+                    2 => Ok((
+                        SystemTime::UNIX_EPOCH + Duration::from_secs(age_of_second),
+                        "А.md".to_owned(),
+                    )),
+                    _ => Err(io::Error::other(
+                        "дата этой заметки не участвует в выборе написания",
+                    )),
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                tags.iter().find(|t| t.key == "tag").unwrap().display,
+                expected
+            );
+            reads.sort_unstable();
+            assert_eq!(reads, [1, 2]);
+        }
+    }
 }
