@@ -35,16 +35,36 @@ pub fn read_entry(vault: &Vault, note: &NoteRef) -> CoreResult<NoteEntry> {
     })
 }
 
-/// Изменившийся файл читается заново. Времена и размер берутся по тому же
-/// дескриптору, что и текст для разбора, в том числе после внешней замены.
-pub(crate) fn read_current_entry(vault: &Vault, path: &VaultPath) -> CoreResult<NoteEntry> {
+pub(crate) fn read_document(vault: &Vault, note: &NoteRef) -> CoreResult<super::search::Document> {
+    let read = vault.read_note(&note.path)?;
+    Ok(document(&read.text, read.version, note.created_ms))
+}
+
+/// Перечитывает изменившуюся заметку по текущему дескриптору. Построение
+/// токенов, ссылок и хэша такое же, как при полной сборке индекса.
+pub(crate) fn read_current_document(
+    vault: &Vault,
+    path: &VaultPath,
+) -> CoreResult<super::search::Document> {
     let (text, version, created_ms) = vault.read_index_text(path)?;
-    Ok(NoteEntry {
-        size: version.size,
-        modified_ms: version.modified_ms,
-        created_ms,
-        parsed: markdown::parse(&text),
-    })
+    Ok(document(&text, version, created_ms))
+}
+
+fn document(
+    text: &str,
+    version: crate::commands::FileVersion,
+    created_ms: i64,
+) -> super::search::Document {
+    super::search::Document {
+        entry: NoteEntry {
+            size: version.size,
+            modified_ms: version.modified_ms,
+            created_ms,
+            parsed: markdown::parse(text),
+        },
+        words: super::search::words(text),
+        hash: version.hash,
+    }
 }
 
 /// Собирает индекс хранилища с нуля: обходит папку, читает и разбирает все
@@ -127,11 +147,12 @@ pub(super) fn rebuild_with(
     let next = AtomicUsize::new(0);
     let stopped = AtomicBool::new(false);
     let worker = || {
-        let mut batch: Vec<(VaultPath, Option<NoteEntry>)> = Vec::with_capacity(BATCH);
+        let mut batch: Vec<(VaultPath, Option<super::search::Document>)> =
+            Vec::with_capacity(BATCH);
         loop {
             let note = notes.get(next.fetch_add(1, Ordering::Relaxed));
             if let Some(note) = note {
-                batch.push((note.path.clone(), read_entry(vault, note).ok()));
+                batch.push((note.path.clone(), read_document(vault, note).ok()));
                 after_read(&note.path);
             }
             let flush = batch.len() == BATCH || (note.is_none() && !batch.is_empty());
