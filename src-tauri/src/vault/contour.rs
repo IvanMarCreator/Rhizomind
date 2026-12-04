@@ -282,7 +282,7 @@ pub(super) fn strip_root<'a>(root: &Path, real: &'a Path) -> Option<&'a Path> {
 }
 
 /// Компонент пути для сравнения на Windows.
-fn component_key(component: Component<'_>) -> String {
+pub(super) fn component_key(component: Component<'_>) -> String {
     use std::path::Prefix;
     match component {
         Component::Prefix(prefix) => match prefix.kind() {
@@ -298,6 +298,26 @@ fn component_key(component: Component<'_>) -> String {
         },
         other => other.as_os_str().to_string_lossy().to_lowercase(),
     }
+}
+
+/// Короткое написание, которое Windows сообщает для уже проверенного корня.
+#[cfg(windows)]
+pub(super) fn short_root_name(root: &Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let input: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: вход завершается нулём. Первый вызов определяет размер в u16,
+    // второй получает буфер ровно этой ёмкости. При изменении размера — отказ.
+    let capacity = unsafe { GetShortPathNameW(input.as_ptr(), std::ptr::null_mut(), 0) };
+    if capacity == 0 {
+        return None;
+    }
+    let mut output = vec![0; capacity as usize];
+    let len = unsafe { GetShortPathNameW(input.as_ptr(), output.as_mut_ptr(), capacity) };
+    (len != 0 && len < capacity)
+        .then(|| PathBuf::from(OsString::from_wide(&output[..len as usize])))
 }
 
 /// Итоговый путь открытого файла по дескриптору; `None` — ОС не сообщает.

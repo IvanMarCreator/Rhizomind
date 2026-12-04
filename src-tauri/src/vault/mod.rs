@@ -132,6 +132,8 @@ pub struct OpenOptions {
 /// главного потока.
 pub struct Vault {
     contour: Contour,
+    /// Имя 8.3 самого корня, полученное от Windows при открытии хранилища.
+    clipboard_short_root: Option<PathBuf>,
     /// `.rhizomind/` — канонический путь, проверен при открытии.
     service: PathBuf,
     /// Свои записи — общий журнал с наблюдателем за папкой.
@@ -236,8 +238,13 @@ impl Vault {
             let handle = contour::open_dir(&dir).map_err(io_error)?;
             contour.check_opened(&handle, &dir, true)?;
         }
+        #[cfg(windows)]
+        let clipboard_short_root = contour::short_root_name(&root).filter(|short| short != &root);
+        #[cfg(not(windows))]
+        let clipboard_short_root = None;
         let vault = Self {
             contour,
+            clipboard_short_root,
             service,
             own_writes: options.own_writes,
             trash_backend: options.trash,

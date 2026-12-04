@@ -1,5 +1,6 @@
 import { copiedPath, setClipboard } from './attachment-clipboard.ts';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createTestVault, removeTestVault, startApp, type Session } from './driver.ts';
@@ -10,6 +11,7 @@ const dialog = '[role="dialog"][aria-label="Вставить вложение"]'
 
 describe('вставка вложений', () => {
   let vault: string;
+  let shortRoot: string;
   let session: Session;
   async function openNote(name: string): Promise<string> {
     await openFromTree(session.browser, name);
@@ -20,7 +22,23 @@ describe('вставка вложений', () => {
   beforeAll(async () => {
     const notes = ['План', 'Скриншот из буфера', 'Исправление имени',
       ...['path','files','mixed'].flatMap((format) => [`Внешний ${format}`, `Внутренний ${format}`])];
-    vault = createTestVault('Вставка', Object.fromEntries(notes.map((name) => [`${name}.md`, 'Начало'])));
+    vault = realpathSync.native(createTestVault('Вставка вложения', Object.fromEntries(notes.map((name) => [`${name}.md`, 'Начало']))));
+    shortRoot = vault;
+    if (process.platform === 'win32') {
+      // Узнаём форму 8.3 только своего тестового корня. В буфер затем попадёт
+      // обычный абсолютный путь, как из Проводника или «Копировать как путь».
+      const command = spawnSync('cmd.exe', ['/d','/u','/v:off','/c','for %I in ("%RHZ_FIXTURE_ROOT%") do @echo "%~sI"'], {
+        env: { ...process.env, RHZ_FIXTURE_ROOT: vault }, encoding: 'utf16le',
+        windowsHide: true, windowsVerbatimArguments: true,
+      });
+      if (command.error) throw command.error;
+      const quoted = command.stdout.trim();
+      if (command.status !== 0 || !quoted.startsWith('"') || !quoted.endsWith('"')) {
+        throw new Error('Windows не вернула путь к тестовому хранилищу');
+      }
+      shortRoot = quoted.slice(1,-1);
+      console.info('Windows предоставила короткое имя для тестовой папки:', shortRoot.toLowerCase() !== vault.toLowerCase());
+    }
     mkdirSync(path.join(vault, 'Исходники'));
     writeFileSync(path.join(vault, 'Исходники', 'Таблица.csv'), 'яблоко;груша\r\n');
     for (const name of ['Отчёт +ёж.bin', 'Копия +ёж.bin', 'План +ёж.bin']) {
@@ -107,6 +125,8 @@ describe('вставка вложений', () => {
       expect(requests.join('')).not.toContain('requested-image');
       expect(readdirSync(vault).filter((file) => file.endsWith('.png'))).toEqual(images);
       await shot(browser, 'external-' + format);
+      await previous.click();
+      await previous.waitForExist({ reverse: true });
     } finally { if (helper.exitCode === null) helper.kill(); }
   });
 
@@ -119,7 +139,10 @@ describe('вставка вложений', () => {
     const note = await openNote(`Внутренний ${format}`);
     const source = path.join(vault, 'Исходники', original);
     const images = readdirSync(vault).filter((name) => name.endsWith('.png'));
-    const helper = await setClipboard(format, source);
+    let root = vault;
+    if (format === 'files') root = shortRoot;
+    if (format === 'path') root = path.join(path.dirname(shortRoot), path.basename(vault));
+    const helper = await setClipboard(format, path.join(root, 'Исходники', original));
     const requests: string[] = [];
     helper.stdout?.on('data', (chunk: Buffer) => requests.push(chunk.toString()));
     try {
