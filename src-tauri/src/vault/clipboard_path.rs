@@ -37,7 +37,32 @@ fn file_uri(text: &str) -> Option<PathBuf> {
     uri.to_file_path().ok()
 }
 
-pub(super) fn relative(root: &Path, reference: &str) -> Option<VaultPath> {
+// Windows может смешивать длинные и короткие имена каталогов в одном пути.
+// Обе формы каждой позиции принадлежат одному известному корню. Префиксы
+// диска и UNC всегда сравниваются с каноническим корнем, как в contour.
+fn strip_short_root<'a>(root: &Path, short: &Path, input: &'a Path) -> Option<&'a Path> {
+    let mut aliases = short.components();
+    let mut candidate = input.components();
+    for long in root.components() {
+        let alias = aliases.next()?;
+        let actual = contour::component_key(candidate.next()?);
+        if actual == contour::component_key(long) {
+            continue;
+        }
+        if !matches!((long, alias), (Component::Normal(_), Component::Normal(_)))
+            || actual != contour::component_key(alias)
+        {
+            return None;
+        }
+    }
+    aliases.next().is_none().then_some(candidate.as_path())
+}
+
+pub(super) fn relative(
+    root: &Path,
+    short_root: Option<&Path>,
+    reference: &str,
+) -> Option<VaultPath> {
     let text = reference.trim();
     let text = text
         .strip_prefix('"')
@@ -75,7 +100,8 @@ pub(super) fn relative(root: &Path, reference: &str) -> Option<VaultPath> {
     ) {
         return None;
     }
-    let tail = contour::strip_root(root, &path)?;
+    let tail =
+        contour::strip_root(root, &path).or_else(|| strip_short_root(root, short_root?, &path))?;
     let parts = tail
         .components()
         .map(|part| match part {
@@ -96,6 +122,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attachment_clipboard_short_root_rejects_mirrored_and_neighboring_roots_without_io() {
+        let (long, short) = (
+            Path::new(r"C:\Local profiles\Sample Vault"),
+            Some(Path::new(r"C:\LOCALP~1\SAMPLE~1")),
+        );
+        let file = VaultPath::from_components(["media", "image.png"]);
+        for valid in [
+            r"C:\LOCALP~1\Sample Vault\media\image.png",
+            r"C:\Local profiles\SAMPLE~1\media\image.png",
+            "file:///C:/LOCALP~1/SAMPLE~1/media/image.png",
+        ] {
+            assert_eq!(relative(long, short, valid), Some(file.clone()), "{valid}");
+        }
+        for outside in [
+            r"D:\LOCALP~1\SAMPLE~1\media\image.png",
+            r"C:\LOCALP~2\SAMPLE~1\media\image.png",
+            r"C:\LOCALP~1\SAMPLE~2\media\image.png",
+            r"C:\LOCALP~1\SAMPLE~10\media\image.png",
+            r"C:\LOCALP~1\SAMPLE~1\..\SAMPLE~2\media\image.png",
+            r"\\?\C:\LOCALP~1\SAMPLE~1\media\image.png",
+            "file:///C:/LOCALP~1/SAMPLE~1/%2e%2e/SAMPLE~2/media/image.png",
+        ] {
+            assert_eq!(relative(long, short, outside), None, "{outside}");
+        }
+    }
+
+    #[test]
     fn attachment_clipboard_accepts_only_matching_open_unc_root_without_io() {
         let plain = Path::new(r"\\rhz-fixture.invalid\Share\Vault");
         let canonical = Path::new(r"\\?\UNC\rhz-fixture.invalid\Share\Vault");
@@ -106,7 +159,11 @@ mod tests {
 
         for root in [plain, canonical] {
             for valid in [raw, uri] {
-                assert_eq!(relative(root, valid), Some(expected.clone()), "{valid}");
+                assert_eq!(
+                    relative(root, None, valid),
+                    Some(expected.clone()),
+                    "{valid}"
+                );
             }
             for outside in [
                 r"\\other.invalid\Share\Vault\file.png",
@@ -121,11 +178,11 @@ mod tests {
                 "file://rhz-fixture.invalid/Share/Vault/a%2fb.png",
                 "file://rhz-fixture.invalid/Share/Vault/%2e%2e/file.png",
             ] {
-                assert_eq!(relative(root, outside), None, "{outside}");
+                assert_eq!(relative(root, None, outside), None, "{outside}");
             }
         }
         for network in [raw, uri] {
-            assert_eq!(relative(Path::new(r"C:\Vault"), network), None);
+            assert_eq!(relative(Path::new(r"C:\Vault"), None, network), None);
         }
     }
 }

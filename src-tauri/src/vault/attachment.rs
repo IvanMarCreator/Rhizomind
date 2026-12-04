@@ -82,7 +82,11 @@ impl Vault {
         note: &VaultPath,
         reference: &str,
     ) -> CoreResult<AttachmentOutcome> {
-        let Some(path) = super::clipboard_path::relative(self.root(), reference) else {
+        let Some(path) = super::clipboard_path::relative(
+            self.root(),
+            self.clipboard_short_root.as_deref(),
+            reference,
+        ) else {
             return Ok(AttachmentOutcome::ExternalPath);
         };
         let name = path.file_name().ok_or_else(contour::invalid_path)?;
