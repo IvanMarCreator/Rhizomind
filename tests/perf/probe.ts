@@ -12,6 +12,8 @@
 // Функции, передаваемые в browser.execute, выполняются в окне и должны быть
 // самодостаточными (CSP окна запрещает eval, поэтому условия — по имени режима).
 
+import type { Backlinks, IndexReply } from '../../src/api/types.ts';
+
 /**
  * Где ждать ответа:
  * - `options` — в окне появились пункты списка (открытие быстрого перехода);
@@ -20,6 +22,39 @@
  * - `editor-text` — в тексте редактора появилась строка `arg` (открытие заметки).
  */
 export type ProbeMode = 'options' | 'listbox' | 'editor' | 'editor-text';
+
+/** Состояние единственной добавляемой ссылки в нагрузочном хранилище.
+ * Выполняется внутри окна: принимаем явный ответ для той же заметки и панели. */
+export function activeBacklink(target: string, source: string): 'pending' | 'absent' | 'present' {
+  const title = document.querySelector('nav[aria-label="Путь к заметке"]')?.textContent?.trim();
+  const panel = document.querySelector('aside.right-panel');
+  if (title !== target || !panel?.querySelector('[role="tab"][aria-selected="true"][aria-label="Обратные ссылки"]')) return 'pending';
+  const view = panel.querySelector('.backlinks');
+  if (view?.querySelector('.state-text')?.textContent?.trim() === 'Нет обратных ссылок') return 'absent';
+  const row = Array.from(view?.querySelectorAll('.group') ?? []).find(
+    (group) => group.querySelector('button.note')?.getAttribute('aria-label') === `Открыть «${source}»`,
+  );
+  return row?.querySelector('button.line mark.link')?.textContent === `[[${target}]]` ? 'present' : 'pending';
+}
+
+/** Вызывается только после неудачного замера, чтобы отличить состояние ядра от панели. */
+export async function diagnoseBacklink(target: string, source: string): Promise<string> {
+  const title = document.querySelector('nav[aria-label="Путь к заметке"]')?.textContent?.trim();
+  const panel = document.querySelector('.backlinks');
+  const display = panel?.querySelector('.state-text, [role="alert"]')?.textContent?.trim() ??
+    `групп: ${panel?.querySelectorAll('.group').length ?? 'панель закрыта'}`;
+  const api = (window as unknown as {
+    __TAURI_INTERNALS__: { invoke(command: string, args: unknown): Promise<IndexReply<Backlinks>> }
+  }).__TAURI_INTERNALS__;
+  const reply = api.invoke('backlinks_list', { request: { path: [`${target}.md`] } }).then((data) => {
+    if (data.status === 'index_building') return `строится (${data.done}/${data.total})`;
+    const group = data.notes.find((note) => note.name === source);
+    const exact = group?.links.some((line) => line.snippet.slice(line.from_utf16, line.to_utf16) === `[[${target}]]`);
+    return `готов, групп ${data.notes_total}, источник ${Boolean(group)}, строка ${Boolean(exact)}`;
+  }).catch(() => 'ошибка запроса');
+  const core = await Promise.race([reply, new Promise<string>((resolve) => setTimeout(() => resolve('нет ответа'), 1000))]);
+  return `заметка «${title}», панель «${display}», ядро: ${core}`;
+}
 
 export interface ProbeRecord {
   key: string;

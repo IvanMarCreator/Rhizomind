@@ -409,6 +409,87 @@ fn disk(notes: &[(&str, &str)]) -> Disk {
 }
 
 #[test]
+fn changed_entry_reads_current_contents_and_file_times() {
+    let d = disk(&[("Папка/А.md", "старая версия")]);
+    let path = vp("Папка/А.md");
+    std::fs::write(
+        d.root.join("Папка/А.md"),
+        b"\xef\xbb\xbf# New\r\n[[B]]\r\n\xff",
+    )
+    .unwrap();
+    let entry = super::read_current_document(&d.vault, &path)
+        .expect("текущая заметка")
+        .entry;
+    assert_eq!(entry.created_ms, d.vault.note_created_ms(&path).unwrap());
+    assert_eq!(
+        entry.modified_ms,
+        d.vault.read_note(&path).unwrap().version.modified_ms
+    );
+    assert_eq!(entry.size, d.vault.read_note(&path).unwrap().version.size);
+    assert_eq!(entry.parsed.links[0].line, 2);
+    assert_eq!(entry.parsed.links[0].span, 6..11);
+    std::fs::remove_file(d.root.join("Папка/А.md")).unwrap();
+    assert!(super::read_current_document(&d.vault, &path).is_err());
+}
+
+#[test]
+fn changed_search_document_matches_a_rebuild_after_an_external_edit() {
+    let d = disk(&[]);
+    let path = vp("Сводка.md");
+    let mut index = VaultIndex::new();
+    let find = |index: &VaultIndex, text: &str| {
+        let query = super::query::SearchQuery {
+            text: text.to_owned(),
+            ..Default::default()
+        };
+        query
+            .first_page(&d.vault, |limit| query.candidates(index, limit))
+            .unwrap()
+            .items
+    };
+    for (bytes, query, previous) in [
+        (
+            "\u{feff}# Первая версия\r\n😀 Проверками занимался отдел. #дела\r\n[[Аудит]]",
+            "проверка",
+            "документ",
+        ),
+        (
+            "\u{feff}# Другая версия\r\n😀 Документы готовы. #дела\r\n[[Бюджет]]",
+            "документ",
+            "проверка",
+        ),
+    ] {
+        std::fs::write(d.root.join("Сводка.md"), bytes.as_bytes()).unwrap();
+        let note = NoteRef {
+            path: path.clone(),
+            created_ms: d.vault.note_created_ms(&path).unwrap(),
+        };
+        let full = super::read_document(&d.vault, &note).unwrap();
+        let incremental = super::read_current_document(&d.vault, &path).unwrap();
+        assert_eq!(incremental.entry, full.entry);
+        assert_eq!(incremental.words, full.words);
+        assert_eq!(
+            incremental.hash,
+            blake3::hash(bytes.as_bytes()).to_hex().to_string()
+        );
+        assert_eq!(incremental.hash, full.hash);
+        index.upsert_document(path.clone(), incremental);
+        let hits = find(&index, query);
+        assert_eq!(hits.len(), 1, "выдача запроса {query}");
+        let pos = hits[0].location.as_ref().unwrap();
+        assert_eq!((pos.line, pos.column_utf16), (2, 3));
+        assert_eq!(pos.snippet, bytes.lines().nth(1).unwrap());
+        let absent = super::query::SearchQuery {
+            text: previous.to_owned(),
+            ..Default::default()
+        };
+        assert!(absent.candidates(&index, None).unwrap().paths.is_empty());
+    }
+    assert_eq!(find(&index, "документы").len(), 1);
+    assert!(find(&index, "доку").is_empty());
+}
+
+#[test]
 fn read_entry_parses_note_from_disk() {
     let d = disk(&[("Папка/А.md", "\u{feff}строка\r\n[[Б]] #тег\r\n")]);
     let note = NoteRef {
