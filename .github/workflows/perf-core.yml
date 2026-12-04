@@ -16,7 +16,7 @@ name: perf-core
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!codex/qa-typing-pair"]
   workflow_dispatch:
 
 permissions:

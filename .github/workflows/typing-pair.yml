@@ -1,0 +1,48 @@
+name: Парное сравнение ввода 0.1 и 0.2
+on:
+  push:
+    branches: ["codex/qa-typing-pair"]
+permissions:
+  contents: read
+env:
+  PAIR_REFERENCE: 7107d041e92f5328090572cbfcd8642587756a55
+  PAIR_CANDIDATE: 6c73e0fb94909c0a804fa426e8904cfa0f816a22
+jobs:
+  typing-pair:
+    runs-on: windows-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PAIR_REFERENCE }}
+          path: pair-reference
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PAIR_CANDIDATE }}
+          path: pair-candidate
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            pair-reference/package-lock.json
+            pair-candidate/package-lock.json
+      - name: Инструменты и сборка обоих окон
+        shell: pwsh
+        run: ./tools/typing-pair/build.ps1
+      - name: Опыт на одном рабочем столе раннера
+        timeout-minutes: 45
+        shell: pwsh
+        run: node tools/typing-pair/run.ts
+      - name: Исходные замеры, версии и парные разности
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: typing-pair-Windows
+          path: test-results/typing-pair
+          if-no-files-found: warn
+          retention-days: 14
