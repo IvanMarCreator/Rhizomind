@@ -33,7 +33,7 @@ import { applicationPath, startApp, type Session } from '../e2e/driver.ts';
 import { openFromTree, showView } from '../e2e/kt1.ts';
 import { saveScreenshot } from '../e2e/screenshot.ts';
 import { openFromManager, type TreeOpen } from './open-window.ts';
-import { atParagraphEnd, middleParagraphs, selectMiddleParagraph, type ParagraphLocations } from './middle-caret.ts';
+import { atParagraphEnd, middleParagraphs, type ParagraphLocations } from './middle-caret.ts';
 import { activeBacklink, armProbe, collectProbe, diagnoseBacklink, finishProbe } from './probe.ts';
 import { median, ms, nth, renderTable, summarize, type Measured } from './stats.ts';
 import { LONG_LINES, LONG_MARKER, LONG_TITLE, NOTES, SEED, prepareVault, removeVault, type PerfVault } from './vault.ts';
@@ -89,7 +89,10 @@ async function placeCaret(browser: WebdriverIO.Browser, where: 'конец' | '�
   if (where === 'конец') await browser.keys(['Control', 'End']);
   else if (where === 'начало') await browser.keys(['Control', 'Home']);
   else {
-    const text = await browser.execute(selectMiddleParagraph, paragraphs);
+    const text = await browser.execute((locations) => window.__rzPerfSelectMiddle(locations), paragraphs);
+    await browser.waitUntil(async () => await browser.execute(atParagraphEnd, text), {
+      timeout: 5_000, timeoutMsg: 'Выбранный исходный абзац не появился в редакторе',
+    });
     await browser.keys('End');
     expect(await browser.execute(atParagraphEnd, text), 'каретка в конце выбранного абзаца в середине заметки').toBe(true);
   }
