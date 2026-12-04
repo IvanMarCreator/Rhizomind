@@ -47,7 +47,7 @@ describe('заголовок заметки над текстом', () => {
   });
 
   it('клик — поле ввода; Enter сохраняет; дерево и оболочка получают новый путь', async () => {
-    const { calls, host, tree } = await setup();
+    const { calls, host, tree, view } = await setup();
     await fireEvent.click(screen.getByRole('button', { name: 'Встреча по запуску' }));
     expect(field().value).toBe('Встреча по запуску');
     expect(screen.getByText('Enter — сохранить · Esc — отменить')).toBeTruthy();
@@ -64,6 +64,8 @@ describe('заголовок заметки над текстом', () => {
       ['Проекты', 'Встреча по запуску 03.11.md'],
     );
     expect(tree.entry(['Проекты', 'Встреча по запуску 03.11.md'])).toBeTruthy();
+    await view.rerender({ path: ['Проекты', 'Встреча по запуску 03.11.md'] });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Встреча по запуску 03.11' }));
   });
 
   it('ошибка имени — пояснение под полем, Enter не срабатывает; Esc отменяет', async () => {
@@ -74,7 +76,7 @@ describe('заголовок заметки над текстом', () => {
     await fireEvent.keyDown(field(), { key: 'Enter' });
     await fireEvent.keyDown(field(), { key: 'Escape' });
     expect(screen.queryByRole('textbox')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Встреча по запуску' })).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Встреча по запуску' })));
     expect(calls.some(([c]) => c === 'entry_rename')).toBe(false);
   });
 

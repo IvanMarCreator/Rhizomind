@@ -29,10 +29,11 @@
     editingPath = [...path];
   }
 
-  async function finishEditing() {
+  async function finishEditing(restoreFocus: boolean) {
     editingPath = null;
+    if (!restoreFocus) return;
     await tick();
-    button?.focus();
+    if (document.activeElement === document.body) button?.focus();
   }
 </script>
 
@@ -47,7 +48,7 @@
       ext={parts.ext}
       renaming={target}
       save={(name) => tree.rename(target, name)}
-      onDone={() => void finishEditing()}
+      onDone={finishEditing}
     />
   {:else}
     <h1 class="heading">
