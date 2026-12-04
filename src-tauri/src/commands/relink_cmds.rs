@@ -720,10 +720,9 @@ impl<'a> ProgressEvents<'a> {
     }
 }
 
-/// Список заметок сейчас — собственная копия для выполнения плана: замок
-/// списка заметок не держится, пока пишутся файлы.
-fn current_links(open: &OpenVault) -> Links {
-    Links::new(open.read_notes().note_refs())
+/// Снимок текущих правил разрешения ссылок для выполнения плана.
+fn current_links(open: &OpenVault) -> Arc<Links> {
+    open.read_notes().links_snapshot()
 }
 
 /// Итог выполнения: индекс перечитывает переписанные заметки, окну —
