@@ -314,9 +314,10 @@
             ext={parts.ext}
             renaming={row.node.path}
             save={(name) => tree.rename(row.node.path, name)}
-            onDone={() => {
+            onDone={(restoreFocus) => {
+              if (tree.renaming && !samePath(tree.renaming, row.node.path)) return;
               tree.cancelRename();
-              focusTree();
+              if (restoreFocus) focusTree();
             }}
           />
         {:else}

@@ -5,7 +5,7 @@
 // файл, если текст не изменился.
 import { EditorView } from '@codemirror/view';
 import { clearMocks } from '@tauri-apps/api/mocks';
-import { cleanup, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { CoreError, FileVersion, NoteReadResponse, NoteWriteResponse, Settings, VaultPath } from '../api/index.ts';
@@ -269,6 +269,60 @@ describe('автосохранение и индикатор', () => {
 describe('закрытие окна (задача 0.7): сигнал ядра window:close-requested', () => {
   const answers = (calls: RecordedCall[]) =>
     calls.map(([command]) => command).filter((command) => command.startsWith('window_close_'));
+
+  it.each([
+    ['дерево', 'ответ команды'],
+    ['дерево', 'событие дерева'],
+    ['заголовок', 'ответ команды'],
+    ['заголовок', 'событие дерева'],
+  ])('редактор сохраняет фокус и ввод после переименования через %s: первым приходит %s', async (source, first) => {
+    const disk = new Disk({ 'Без названия.md': [] });
+    let reply!: () => void;
+    const renamed = new Promise<void>((resolve) => {
+      reply = resolve;
+    });
+    const { model, view, calls } = await openWindow(disk, ['Без названия.md'], {
+      tree_list: () => ({ entries: [{ kind: 'note', path: ['Без названия.md'] }] }),
+      name_check: () => ({ status: 'ok', warning: null }),
+      relink_preview: () => ({ status: 'ready', notes: 0, links: 0, token: 'rename' }),
+      entry_rename: async () => {
+        disk.files.set('Итоги года.md', new Uint8Array());
+        disk.files.delete('Без названия.md');
+        await renamed;
+        return { path: ['Итоги года.md'] };
+      },
+    });
+    if (source === 'дерево') {
+      await fireEvent.click(screen.getByRole('treeitem', { name: 'Без названия' }));
+      await fireEvent.keyDown(screen.getByRole('tree'), { key: 'F2' });
+    } else {
+      await fireEvent.click(screen.getByRole('button', { name: 'Без названия' }));
+    }
+    const field = screen.getByRole('textbox', { name: 'Новое имя' });
+    await fireEvent.input(field, { target: { value: 'Итоги года' } });
+    await fireEvent.keyDown(field, { key: 'Enter' });
+    await waitFor(() => expect(disk.files.has('Итоги года.md')).toBe(true));
+
+    view.focus();
+    expect(document.activeElement).toBe(view.contentDOM);
+    if (first === 'событие дерева') {
+      await emitCoreEvent('vault:changed', {
+        rescan: false,
+        changes: [{ kind: 'renamed', from: ['Без названия.md'], to: ['Итоги года.md'] }],
+      });
+      await tick();
+      expect(document.activeElement === view.contentDOM).toBe(true);
+    }
+    reply();
+    await waitFor(() => expect(model.currentPath).toEqual(['Итоги года.md']));
+    // Следующий ввод приходит после завершения обработчика команды и обновления DOM.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(document.activeElement === view.contentDOM).toBe(true);
+    type(view, 'Год закрыт');
+    await emitCoreEvent('window:close-requested', { sessionEnd: false });
+    await waitFor(() => expect(answers(calls)).toEqual(['window_close_ready']));
+    expect(disk.files.get('Итоги года.md')).toEqual(Uint8Array.from(utf8('Год закрыт')));
+  });
 
   it('ввод записывается, и только потом ядру уходит «готово»', async () => {
     const disk = new Disk(SAMPLES);

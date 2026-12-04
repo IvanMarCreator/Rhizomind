@@ -131,7 +131,7 @@ pub fn parse_target(inner: &str) -> Result<LinkTarget, InvalidTarget> {
 
 /// Заметка с заранее посчитанными ключами — для разрешения и кратчайшего
 /// пути (общий список и вид «после», [`NotesView`]).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Note {
     path: VaultPath,
     created_ms: i64,
@@ -163,7 +163,7 @@ impl Note {
 }
 
 /// Заметка общего списка: ещё порядок путей и строка нечёткого поиска.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Entry {
     note: Note,
     /// Место в порядке путей ядра (подсказки при равной оценке).
@@ -174,7 +174,7 @@ struct Entry {
 /// Ссылки одного хранилища. Список заметок заменяется целиком
 /// (`replace_notes`) или по изменениям (`splice`, список заметок окна);
 /// запросы не меняют состояние.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Links {
     entries: Vec<Entry>,
     /// Заметки по ключу имени без `.md`.

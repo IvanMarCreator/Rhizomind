@@ -409,6 +409,28 @@ fn disk(notes: &[(&str, &str)]) -> Disk {
 }
 
 #[test]
+fn changed_entry_reads_current_contents_and_file_times() {
+    let d = disk(&[("Папка/А.md", "старая версия")]);
+    let path = vp("Папка/А.md");
+    std::fs::write(
+        d.root.join("Папка/А.md"),
+        b"\xef\xbb\xbf# New\r\n[[B]]\r\n\xff",
+    )
+    .unwrap();
+    let entry = super::read_current_entry(&d.vault, &path).expect("текущая заметка");
+    assert_eq!(entry.created_ms, d.vault.note_created_ms(&path).unwrap());
+    assert_eq!(
+        entry.modified_ms,
+        d.vault.read_note(&path).unwrap().version.modified_ms
+    );
+    assert_eq!(entry.size, d.vault.read_note(&path).unwrap().version.size);
+    assert_eq!(entry.parsed.links[0].line, 2);
+    assert_eq!(entry.parsed.links[0].span, 6..11);
+    std::fs::remove_file(d.root.join("Папка/А.md")).unwrap();
+    assert!(super::read_current_entry(&d.vault, &path).is_err());
+}
+
+#[test]
 fn read_entry_parses_note_from_disk() {
     let d = disk(&[("Папка/А.md", "\u{feff}строка\r\n[[Б]] #тег\r\n")]);
     let note = NoteRef {

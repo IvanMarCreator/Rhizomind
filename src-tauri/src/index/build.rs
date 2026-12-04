@@ -35,6 +35,18 @@ pub fn read_entry(vault: &Vault, note: &NoteRef) -> CoreResult<NoteEntry> {
     })
 }
 
+/// Изменившийся файл читается заново. Времена и размер берутся по тому же
+/// дескриптору, что и текст для разбора, в том числе после внешней замены.
+pub(crate) fn read_current_entry(vault: &Vault, path: &VaultPath) -> CoreResult<NoteEntry> {
+    let (text, version, created_ms) = vault.read_index_text(path)?;
+    Ok(NoteEntry {
+        size: version.size,
+        modified_ms: version.modified_ms,
+        created_ms,
+        parsed: markdown::parse(&text),
+    })
+}
+
 /// Собирает индекс хранилища с нуля: обходит папку, читает и разбирает все
 /// заметки параллельно и вставляет их в `index` пачками; в конце убирает
 /// записи заметок, которых больше нет, и объявляет индекс готовым.

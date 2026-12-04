@@ -132,9 +132,11 @@ jobs:
       # Замеры ядра `perf_` (задача 0.2-7.1) — отдельное задание
       # (.github/workflows/perf-core.yml): их пределы не останавливают сборку
       # и сценарные тесты.
+      # Параллельные замеры на одном раннере конкурируют за диск и процессор.
+      # Сборка индекса внутри своего теста продолжает использовать рабочие потоки.
       - name: Производительность поиска ядра
         shell: bash
-        run: cargo test -p rhizomind --release --locked --lib -- --ignored --nocapture --skip watcher::load_tests --skip dialogs::folder_windows --skip perf_
+        run: cargo test -p rhizomind --release --locked --lib -- --ignored --nocapture --test-threads=1 --skip watcher::load_tests --skip dialogs::folder_windows --skip perf_
 
       # Слежение за папкой под нагрузкой (задача 1.4, ADR 0006): 10 000 файлов,
       # массовая замена как при git checkout, переименования, переполнение.
