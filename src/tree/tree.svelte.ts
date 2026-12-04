@@ -174,6 +174,8 @@ export class FileTreeState {
 
   readonly host: TreeHost;
   #loadSeq = 0;
+  /** Имя уже отправлено: событие ядра может показать новое имя раньше ответа команды. */
+  #submittedRename: RelinkOp | null = null;
   /**
    * Последнее переименование в этом окне — для Ctrl+Z (решение 47); стека нет.
    * `gone` — элемент с тех пор удалили (в том числе снаружи): новый файл с тем
@@ -330,16 +332,17 @@ export class FileTreeState {
    */
   async rename(path: VaultPath, newName: string): Promise<string | null> {
     if (this.question) return null;
+    const op: RelinkOp = { kind: 'rename', path, newName };
+    if (this.renaming && samePath(this.renaming, path)) this.#submittedRename = op;
     try {
-      const done = await this.#relink({ kind: 'rename', path, newName }, true);
+      const done = await this.#relink(op, true);
       if (!done) return null;
       this.#lastRename = samePath(path, done.path) ? null : { from: path, to: done.path, links: done.links };
-      // Поле в дереве закрывается, только если оно было на этом элементе
-      // (переименование из заголовка заметки не трогает поле на другом).
-      if (this.renaming && samePath(this.renaming, done.path)) this.renaming = null;
       return null;
     } catch (error) {
       return error instanceof RelinkFailed ? error.message : userMessage(error);
+    } finally {
+      if (this.#submittedRename === op) this.#submittedRename = null;
     }
   }
 
@@ -611,7 +614,18 @@ export class FileTreeState {
         this.#lastRename = { from, to: [...change.to, ...to.slice(change.from.length)], links };
       }
       if (this.renaming && isInside(this.renaming, change.from)) {
-        this.renaming = [...change.to, ...this.renaming.slice(change.from.length)];
+        const submitted = this.#submittedRename;
+        // Не открывать ещё одно поле имени в новой строке после подтверждения правки.
+        if (
+          submitted &&
+          samePath(this.renaming, submitted.path) &&
+          samePath(change.from, submitted.path) &&
+          samePath(change.to, targetOf(submitted))
+        ) {
+          this.renaming = null;
+        } else {
+          this.renaming = [...change.to, ...this.renaming.slice(change.from.length)];
+        }
       }
     }
     this.entries = entries;
