@@ -520,6 +520,67 @@ impl Vault {
         Ok(text::decode(&bytes).text)
     }
 
+    /// Текст, версия и дата создания одной изменившейся заметки, взятые из
+    /// одного открытого файла. Хэш учитывает исходные BOM и переводы строк.
+    pub(crate) fn read_index_text(
+        &self,
+        path: &VaultPath,
+    ) -> CoreResult<(String, FileVersion, i64)> {
+        self.read_index_with(path, crate::commands::limits::MAX_NOTE_BYTES, &mut || {})
+    }
+
+    fn read_index_with(
+        &self,
+        path: &VaultPath,
+        limit: u64,
+        after_read: &mut impl FnMut(),
+    ) -> CoreResult<(String, FileVersion, i64)> {
+        require_note_name(path)?;
+        for _ in 0..WRITE_ATTEMPTS {
+            let abs = self.contour.resolve(path)?;
+            let mut file = File::open(&abs).map_err(io_error)?;
+            contour::check_opened_at(&file, &abs)?;
+            let before = file.metadata().map_err(io_error)?;
+            if !before.is_file() {
+                return Err(CoreError::new(ErrorCode::NotANote));
+            }
+            let mut bytes = Vec::new();
+            let (hash, size) = if before.len() > limit {
+                let mut hash = blake3::Hasher::new();
+                let size = std::io::copy(&mut file, &mut hash).map_err(io_error)?;
+                (hash.finalize(), size)
+            } else {
+                bytes.reserve(before.len() as usize);
+                (&mut file)
+                    .take(limit + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(io_error)?;
+                (blake3::hash(&bytes), bytes.len() as u64)
+            };
+            after_read();
+            contour::check_opened_at(&file, &abs)?;
+            let current = file.metadata().map_err(io_error)?;
+            if size != before.len()
+                || size != current.len()
+                || before.modified().ok() != current.modified().ok()
+            {
+                continue;
+            }
+            let version = FileVersion {
+                hash: hash.to_hex().to_string(),
+                size,
+                modified_ms: current.modified().map(millis).unwrap_or(0),
+            };
+            let created = current
+                .created()
+                .or_else(|_| current.modified())
+                .map(millis)
+                .unwrap_or(0);
+            return Ok((text::decode(&bytes).text, version, created));
+        }
+        Err(CoreError::new(ErrorCode::IoFailed))
+    }
+
     /// Версия файла больше [`limits::MAX_NOTE_BYTES`] — хэш потоком, без
     /// чтения в память; файл меньше — `None`.
     fn huge_note_version(&self, abs: &Path) -> CoreResult<Option<FileVersion>> {

@@ -131,3 +131,71 @@ fn not_a_note_missing_and_folder() {
         ErrorCode::NotFound
     );
 }
+
+#[test]
+fn index_retries_when_size_crosses_the_read_limit() {
+    for (before, after) in [
+        (b"ok".as_slice(), b"too large".as_slice()),
+        (b"too large", b"ok"),
+    ] {
+        let t = TestVault::new();
+        let path = vp("Заметка.md");
+        t.put("Заметка.md", before);
+        let mut first = true;
+        let (text, version, created_ms) = t
+            .vault
+            .read_index_with(&path, 4, &mut || {
+                if std::mem::take(&mut first) {
+                    t.put("Заметка.md", after);
+                }
+            })
+            .expect("актуальная версия после внешней правки");
+        assert_eq!(version.size, after.len() as u64);
+        assert_eq!(version.hash, blake3::hash(after).to_hex().to_string());
+        assert_eq!(created_ms, t.vault.note_created_ms(&path).unwrap());
+        assert_eq!(text, if after.len() > 4 { "" } else { "ok" });
+    }
+}
+
+#[test]
+fn index_abandons_a_note_that_changed_on_every_read() {
+    let t = TestVault::new();
+    let path = vp("Лист.md");
+    t.put("Лист.md", "а");
+    let mut writes = 0;
+    let error = t
+        .vault
+        .read_index_with(&path, 16, &mut || {
+            writes += 1;
+            t.put("Лист.md", "а".repeat(writes + 1));
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::IoFailed);
+    assert_eq!(writes, super::super::WRITE_ATTEMPTS);
+    assert_eq!(
+        std::fs::read_to_string(t.file("Лист.md")).unwrap(),
+        "а".repeat(writes + 1)
+    );
+}
+
+#[test]
+fn index_rejects_a_note_that_moved_to_a_different_ordinary_folder_during_read() {
+    let t = TestVault::new();
+    let path = vp("Папка/Лист.md");
+    t.put("Папка/Лист.md", "старая версия");
+    let error = t
+        .vault
+        .read_index_with(&path, 1024, &mut || {
+            std::fs::create_dir(t.file("Архив")).unwrap();
+            std::fs::rename(t.file("Папка/Лист.md"), t.file("Архив/Лист.md")).unwrap();
+            t.put("Папка/Лист.md", "новая версия");
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::OutsideVault);
+    let (text, version, _) = t.vault.read_index_text(&path).unwrap();
+    assert_eq!(text, "новая версия");
+    assert_eq!(
+        version.hash,
+        blake3::hash(text.as_bytes()).to_hex().to_string()
+    );
+}

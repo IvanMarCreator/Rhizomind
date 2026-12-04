@@ -42,6 +42,7 @@ export class BacklinksView {
   #path: VaultPath | null = null;
   /** `show` уже вызывали. */
   #started = false;
+  #connected = false;
   /** Номер последнего запроса: ответы на прежние не показываются. */
   #seq = 0;
 
@@ -73,12 +74,18 @@ export class BacklinksView {
       return;
     }
     this.state = { kind: 'loading' };
-    void this.#fetch();
+    this.refresh();
+  }
+
+  /** Первый запрос — после установки подписок, по последнему открытому пути. */
+  connect(): void {
+    this.#connected = true;
+    this.refresh();
   }
 
   /** `index:changed`: обратные ссылки могли измениться — перезапрос (на экране — прежний список). */
   refresh(): void {
-    if (this.#path) void this.#fetch();
+    if (this.#connected && this.#path) void this.#fetch();
   }
 
   /**

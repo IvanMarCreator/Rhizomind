@@ -172,7 +172,7 @@ pub fn replace(temp: TempPath, target: &Path) -> io::Result<()> {
         match replace_file_w(&temp, target, &backup) {
             Ok(()) => {
                 // Временного файла под этим именем больше нет: не удалять.
-                let _ = temp.keep();
+                retire_moved_temp(temp);
                 let _ = std::fs::remove_file(&backup);
                 Ok(())
             }
@@ -191,6 +191,10 @@ pub fn replace(temp: TempPath, target: &Path) -> io::Result<()> {
         sync_parent(target);
         Ok(())
     }
+}
+
+fn retire_moved_temp(mut temp: TempPath) {
+    temp.disable_cleanup(true);
 }
 
 /// Резервное имя для замены: `.note-bak-…` рядом с временным файлом.
@@ -226,7 +230,7 @@ fn recover(code: u32, temp: TempPath, target: &Path, backup: &Path) -> io::Resul
     };
     match moved {
         Ok(()) => {
-            let _ = temp.keep();
+            retire_moved_temp(temp);
             let _ = std::fs::remove_file(backup);
             sync_parent(target);
             Ok(())
@@ -323,4 +327,27 @@ pub fn wide_path(path: &Path) -> Vec<u16> {
     wide.extend(text.encode_wide());
     wide.push(0);
     wide
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn retired_temp_leaves_an_ordinary_file_at_the_reused_name_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    let temp = Builder::new()
+        .tempfile_in(d.path())
+        .unwrap()
+        .into_temp_path();
+    let old = temp.to_path_buf();
+    std::fs::rename(&old, d.path().join("published.md")).unwrap();
+    std::fs::write(&old, b"independent").unwrap();
+    let original_permissions = std::fs::metadata(&old).unwrap().permissions();
+    let mut permissions = original_permissions.clone();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&old, permissions).unwrap();
+    retire_moved_temp(temp);
+    let independent = std::fs::metadata(&old).unwrap();
+    std::fs::set_permissions(&old, original_permissions).unwrap();
+    assert!(independent.permissions().readonly());
+    assert_eq!(std::fs::read(&old).unwrap(), b"independent");
+    d.close().expect("очистка временной папки");
 }

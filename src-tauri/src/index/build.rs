@@ -37,16 +37,34 @@ pub fn read_entry(vault: &Vault, note: &NoteRef) -> CoreResult<NoteEntry> {
 
 pub(crate) fn read_document(vault: &Vault, note: &NoteRef) -> CoreResult<super::search::Document> {
     let read = vault.read_note(&note.path)?;
-    Ok(super::search::Document {
+    Ok(document(&read.text, read.version, note.created_ms))
+}
+
+/// Перечитывает изменившуюся заметку по текущему дескриптору. Построение
+/// токенов, ссылок и хэша такое же, как при полной сборке индекса.
+pub(crate) fn read_current_document(
+    vault: &Vault,
+    path: &VaultPath,
+) -> CoreResult<super::search::Document> {
+    let (text, version, created_ms) = vault.read_index_text(path)?;
+    Ok(document(&text, version, created_ms))
+}
+
+fn document(
+    text: &str,
+    version: crate::commands::FileVersion,
+    created_ms: i64,
+) -> super::search::Document {
+    super::search::Document {
         entry: NoteEntry {
-            size: read.version.size,
-            modified_ms: read.version.modified_ms,
-            created_ms: note.created_ms,
-            parsed: markdown::parse(&read.text),
+            size: version.size,
+            modified_ms: version.modified_ms,
+            created_ms,
+            parsed: markdown::parse(text),
         },
-        words: super::search::words(&read.text),
-        hash: read.version.hash,
-    })
+        words: super::search::words(text),
+        hash: version.hash,
+    }
 }
 
 /// Собирает индекс хранилища с нуля: обходит папку, читает и разбирает все
