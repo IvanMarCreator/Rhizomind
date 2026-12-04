@@ -55,12 +55,68 @@ function setup(fake: IndexFake = { backlinks: { [TARGET.join('/')]: DATA } }, pa
 const listCalls = (calls: RecordedCall[]) => calls.filter(([command]) => command === 'backlinks_list');
 const groups = () => screen.getAllByRole('listitem').filter((item) => item.classList.contains('group'));
 
+/** Tauri ещё не зарегистрировал обработчики в ядре. */
+function delaySubscriptions() {
+  const registration = Promise.withResolvers<undefined>();
+  const internals = window.__TAURI_INTERNALS__;
+  const invoke = internals.invoke;
+  internals.invoke = async (command, args, options) => {
+    if (command === 'plugin:event|listen') await registration.promise;
+    return invoke(command, args, options);
+  };
+  return () => registration.resolve(undefined);
+}
+
 afterEach(() => {
   cleanup();
   clearMocks();
 });
 
 describe('вид «Обратные ссылки»', () => {
+  it.each(['index:changed', 'index:status'] as const)('первый ответ устарел при открытии: последнее %s доходит до панели', async (event) => {
+    let first = true;
+    const calls = mockCore({
+      backlinks_list: async () => {
+        if (!first) return { status: 'ready', ...DATA };
+        first = false;
+        // После снимка ядро обновилось один раз, до доставки первого ответа.
+        if (event === 'index:changed') {
+          await emitCoreEvent(event, {});
+          return { status: 'ready', notes_total: 0, truncated: false, notes: [] };
+        }
+        await emitCoreEvent(event, { state: 'ready', done: 10, total: 10 });
+        return { status: 'index_building', done: 9, total: 10 };
+      },
+    });
+    const panel = new RightPanelModel(testPanelHost({ open: true }));
+    render(Backlinks, { path: TARGET, panel, onOpen: () => undefined });
+    await waitFor(() => expect(panel.counts.backlinks).toBe(3));
+    expect(listCalls(calls)).toHaveLength(2);
+  });
+
+  it('пока слушатели подключаются, переход на другую заметку меняет путь первого запроса', async () => {
+    const other: VaultPath = ['Другая.md'];
+    const calls = mockCore(indexMocks({ backlinks: { [other.join('/')]: DATA } }));
+    const release = delaySubscriptions();
+    const panel = new RightPanelModel(testPanelHost({ open: true }));
+    const component = render(Backlinks, { path: TARGET, panel, onOpen: () => undefined });
+    await component.rerender({ path: other });
+    expect(listCalls(calls)).toHaveLength(0);
+    release();
+    await waitFor(() => expect(panel.counts.backlinks).toBe(3));
+    expect(listCalls(calls).map(([, args]) => args)).toEqual([{ request: { path: other } }]);
+  });
+
+  it('закрытие до подключения освобождает обе подписки и не запрашивает список', async () => {
+    const calls = mockCore(indexMocks());
+    const release = delaySubscriptions();
+    const panel = new RightPanelModel(testPanelHost({ open: true }));
+    const component = render(Backlinks, { path: TARGET, panel, onOpen: () => undefined });
+    component.unmount();
+    release();
+    await waitFor(() => expect(calls.filter(([cmd]) => cmd === 'plugin:event|unlisten')).toHaveLength(2));
+    expect(listCalls(calls)).toHaveLength(0);
+  });
   it('заголовок с числом заметок: вид ставит число в заголовок панели', async () => {
     const { panel, calls } = setup();
     await waitFor(() => expect(panel.counts.backlinks).toBe(3));
