@@ -22,7 +22,7 @@ cargo install --locked tauri-driver@2.1.0
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 $visualStudio = & $vswhere -latest -products '*' -property installationVersion
 npm.cmd ci
-node node_modules/vitest/vitest.mjs run tools/typing-pair/plan.test.ts
+node node_modules/vitest/vitest.mjs run tools/typing-pair
 foreach ($condition in @('reference', 'candidate')) {
   $app = Join-Path $root "pair-$condition"
   $commit = git -C $app rev-parse HEAD

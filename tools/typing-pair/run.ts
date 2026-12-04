@@ -12,6 +12,7 @@ import { activeBacklink, armProbe, collectProbe, finishProbe, type ProbeRecord }
 import { median, percentile } from '../../tests/perf/stats.ts';
 import { LONG_TITLE, prepareVault, removeVault } from '../../tests/perf/vault.ts';
 import { BLOCKS, INTERVALS_MS, KEYS, paired, type Arm } from './plan.ts';
+import { editorLayout } from './layout.ts';
 
 const output = path.resolve('test-results/typing-pair');
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -37,29 +38,7 @@ function fingerprint(root: string): string {
   return hash.digest('hex');
 }
 
-async function layout(browser: WebdriverIO.Browser) {
-  return browser.execute(async (width) => {
-    const editor = document.querySelector<HTMLElement>('.cm-editor');
-    const content = editor?.querySelector<HTMLElement>('.cm-content');
-    if (!editor || !content) throw new Error('Нет редактора');
-    // Обе версии: тот же реальный редактор в режиме живого предпросмотра.
-    // Меняется только ширина колонки, до включения таймера.
-    editor.style.maxWidth = width + 'px';
-    await document.fonts.ready;
-    for (let i = 0; i < 3; i++) await new Promise<void>((done) => requestAnimationFrame(() => done()));
-    let scroller: HTMLElement | null = content.parentElement;
-    while (scroller && !(/auto|scroll/.test(getComputedStyle(scroller).overflowY) && scroller.scrollHeight > scroller.clientHeight)) scroller = scroller.parentElement;
-    if (!scroller) throw new Error('Нет области прокрутки');
-    const style = getComputedStyle(content);
-    const frame: number[] = [];
-    for (let i = 0; i < 10; i++) frame.push(await new Promise<number>((resolve) => requestAnimationFrame(resolve)));
-    const mode = document.querySelector('[role="radiogroup"] [role="radio"][aria-checked="true"]')?.getAttribute('aria-label');
-    return { geometry: { width: content.getBoundingClientRect().width, viewportHeight: scroller.clientHeight, mode,
-      windowWidth: innerWidth, windowHeight: innerHeight, dpr: devicePixelRatio, font: style.fontFamily,
-      fontSize: style.fontSize, lineHeight: style.lineHeight }, userAgent: navigator.userAgent,
-      frameMs: frame.slice(1).map((t, i) => t - (frame[i] ?? t)) };
-  }, geometryTarget);
-}
+type Layout = Awaited<ReturnType<typeof editorLayout>>;
 
 async function place(browser: WebdriverIO.Browser, where: Position, source: ReturnType<typeof middleParagraphs>): Promise<string | null> {
   await browser.execute(() => document.querySelector<HTMLElement>('.cm-content[contenteditable="true"]')?.focus({ preventScroll: true }));
@@ -76,7 +55,7 @@ async function place(browser: WebdriverIO.Browser, where: Position, source: Retu
 }
 
 let commonCorpus: string | undefined;
-let commonGeometry: Awaited<ReturnType<typeof layout>>['geometry'] | undefined;
+let commonGeometry: Layout['geometry'] | undefined;
 async function sample(block: number, arm: Arm) {
   const vault = prepareVault();
   try {
@@ -106,18 +85,26 @@ async function sample(block: number, arm: Arm) {
         await showView(b, 'Обратные ссылки');
         await b.waitUntil(async () => await state() === 'absent', { timeout: 120_000 });
       }
-      const environment = await layout(b);
-      assert.equal(environment.geometry.width, geometryTarget, 'Фактическая ширина ввода');
-      assert.equal(environment.geometry.mode, 'Живой предпросмотр');
-      commonGeometry ??= environment.geometry;
-      assert.deepEqual(environment.geometry, commonGeometry, 'Окна или шрифт различаются');
       const all: number[] = [];
       const raw: object[] = [];
-      const evidence = { block, arm, corpus, exeHash, initialLong, environment, raw };
+      const layouts: { stage: string; actual: Layout }[] = [];
+      const evidence = { block, arm, corpus, exeHash, initialLong, layouts, raw };
       const save = () => emit('block-' + block + '-' + arm + '.json', evidence);
       save();
+      const checkLayout = async (stage: string, calibrate: boolean) => {
+        const actual = await b.execute(editorLayout, { width: geometryTarget, calibrate, sampleFrames: stage === 'открытие' });
+        layouts.push({ stage, actual });
+        save();
+        assert.equal(actual.geometry.width, geometryTarget, 'Ширина текста: ' + stage + ', ' + JSON.stringify(actual.trials));
+        assert.equal(actual.geometry.mode, 'Живой предпросмотр');
+        commonGeometry ??= actual.geometry;
+        assert.deepEqual(actual.geometry, commonGeometry, 'Окна или шрифт различаются: ' + stage);
+      };
+      await checkLayout('открытие', true);
       for (const [p, where] of positions.entries()) {
         const selected = await place(b, where, targets);
+        await checkLayout('до: ' + where, true);
+        if (selected !== null) assert(await b.execute(atParagraphEnd, selected), 'Каретка сместилась при калибровке');
         const original = expected;
         let at = where === 'начало' ? 0 : expected.length;
         if (selected !== null) {
@@ -155,6 +142,7 @@ async function sample(block: number, arm: Arm) {
         raw.push({ where, selected, sentMs, states, timings, extras,
           interKeyMs: timings.slice(1).map((record, i) => record.down - (timings[i]?.down ?? record.down)) });
         save();
+        await checkLayout('после: ' + where, false);
         if (arm === 'B') {
           const observed = states.indexOf(next);
           assert(observed >= 0 && observed < KEYS.length - 1 && states.at(-1) === next, 'Обновление панели должно произойти между реально отправленными клавишами: ' + JSON.stringify(states));
