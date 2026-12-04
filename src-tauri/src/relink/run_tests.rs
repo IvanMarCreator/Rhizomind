@@ -212,9 +212,9 @@ fn interrupted_parallel_writes_preserve_external_edit_on_resume() {
     let Read::Found(journal) = journal::read(&fx.vault) else {
         panic!("после сбоя должен остаться читаемый журнал")
     };
-    assert_eq!(journal.started.len(), 2);
+    assert_eq!(journal.started.len(), 4);
     assert!(journal.done.is_empty());
-    let edited = plan.notes[1].path.components().join("/");
+    let edited = plan.notes[3].path.components().join("/");
     assert_eq!(fx.text(&edited), "[[Планёрка]]");
     fx.put(&edited, "Моя новая правка [[Встреча]]");
 
@@ -235,6 +235,31 @@ fn interrupted_parallel_writes_preserve_external_edit_on_resume() {
         }
     }
     assert!(!fx.journal().exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn parallel_group_stops_before_a_repeated_name_and_keeps_it_pending() {
+    let fx = meeting(&[]);
+    for name in ["00/Ёлка.md", "01/План.md", "02/Е\u{308}лка.md"] {
+        fx.put(name, "[[Встреча]]");
+    }
+    for n in 3..20 {
+        fx.put(&format!("{n:02}/Сводка {n}.md"), "[[Встреча]]");
+    }
+    let (mut plan, renames) = fx.rename(&[("Встреча.md", "Планёрка.md")]);
+    plan.notes
+        .sort_by(|a, b| a.path.components().cmp(b.path.components()));
+    crash_after(1);
+    fx.run(&plan, &renames);
+    let Read::Found(journal) = journal::read(&fx.vault) else {
+        panic!("журнал")
+    };
+    assert_eq!(journal.started.len(), 2);
+    assert_eq!(fx.text("02/Е\u{308}лка.md"), "[[Встреча]]");
+    let report = fx.resume().expect("доделка");
+    assert!(report.failed.is_empty());
+    assert_eq!(fx.text("02/Е\u{308}лка.md"), "[[Планёрка]]");
 }
 
 #[test]
