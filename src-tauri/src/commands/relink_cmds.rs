@@ -1311,9 +1311,6 @@ pub struct DuplicateShared {
     /// путей без ключей и возвратом ключей.
     #[cfg(test)]
     between: Mutex<Option<BetweenHook>>,
-    /// Сколько взятий пачки сейчас ждут возврата ключей (тесты).
-    #[cfg(test)]
-    waiting: std::sync::atomic::AtomicUsize,
 }
 
 /// Шов тестов [`DuplicateShared::settled`].
@@ -1340,6 +1337,9 @@ struct DuplicateState {
     /// вернулись, иначе новые заметки уйдут в следующую пачку без отметки
     /// об изменении состава.
     keying: bool,
+    /// Сколько ответов пользователя вошли в ожидание ключей.
+    #[cfg(test)]
+    answer_waits: usize,
     quiet: Duration,
 }
 
@@ -1350,6 +1350,8 @@ impl Default for DuplicateState {
             last: None,
             pending: false,
             keying: false,
+            #[cfg(test)]
+            answer_waits: 0,
             quiet: duplicates::QUIET,
         }
     }
@@ -1461,10 +1463,11 @@ impl DuplicateShared {
         *self.between.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
-    /// Сколько взятий пачки ждут возврата ключей (тесты).
+    /// Флаг и число входов ответа в ожидание под тем же замком, что в `take`.
     #[cfg(test)]
-    pub fn waiting(&self) -> usize {
-        self.waiting.load(Ordering::SeqCst)
+    pub fn keying_and_answer_waits(&self) -> (bool, usize) {
+        let state = self.lock();
+        (state.keying, state.answer_waits)
     }
 
     /// Ждёт затишья пачки. `false` — поток закрыт.
@@ -1499,7 +1502,9 @@ impl DuplicateShared {
         let mut state = self.lock();
         if state.keying {
             #[cfg(test)]
-            self.waiting.fetch_add(1, Ordering::SeqCst);
+            if !due {
+                state.answer_waits += 1;
+            }
             // Предел ожидания: по его истечении пачка забирается без ключей,
             // которые ещё считаются, — они лягут в следующую пачку с
             // отметкой об изменении состава (`Batch::put_keyed`).
@@ -1508,8 +1513,6 @@ impl DuplicateShared {
                 .wait_timeout_while(state, KEYING_WAIT, |state| state.keying)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
-            #[cfg(test)]
-            self.waiting.fetch_sub(1, Ordering::SeqCst);
         }
         if due && state.remaining(Instant::now()) != Some(Duration::ZERO) {
             return None;

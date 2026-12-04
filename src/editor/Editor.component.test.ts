@@ -270,7 +270,12 @@ describe('закрытие окна (задача 0.7): сигнал ядра wi
   const answers = (calls: RecordedCall[]) =>
     calls.map(([command]) => command).filter((command) => command.startsWith('window_close_'));
 
-  it.each(['ответ команды', 'событие дерева'])('редактор сохраняет фокус и ввод после переименования: первым приходит %s', async (first) => {
+  it.each([
+    ['дерево', 'ответ команды'],
+    ['дерево', 'событие дерева'],
+    ['заголовок', 'ответ команды'],
+    ['заголовок', 'событие дерева'],
+  ])('редактор сохраняет фокус и ввод после переименования через %s: первым приходит %s', async (source, first) => {
     const disk = new Disk({ 'Без названия.md': [] });
     let reply!: () => void;
     const renamed = new Promise<void>((resolve) => {
@@ -287,9 +292,12 @@ describe('закрытие окна (задача 0.7): сигнал ядра wi
         return { path: ['Итоги года.md'] };
       },
     });
-    const tree = screen.getByRole('tree');
-    await fireEvent.click(screen.getByRole('treeitem', { name: 'Без названия' }));
-    await fireEvent.keyDown(tree, { key: 'F2' });
+    if (source === 'дерево') {
+      await fireEvent.click(screen.getByRole('treeitem', { name: 'Без названия' }));
+      await fireEvent.keyDown(screen.getByRole('tree'), { key: 'F2' });
+    } else {
+      await fireEvent.click(screen.getByRole('button', { name: 'Без названия' }));
+    }
     const field = screen.getByRole('textbox', { name: 'Новое имя' });
     await fireEvent.input(field, { target: { value: 'Итоги года' } });
     await fireEvent.keyDown(field, { key: 'Enter' });
@@ -307,6 +315,8 @@ describe('закрытие окна (задача 0.7): сигнал ядра wi
     }
     reply();
     await waitFor(() => expect(model.currentPath).toEqual(['Итоги года.md']));
+    // Следующий ввод приходит после завершения обработчика команды и обновления DOM.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(document.activeElement === view.contentDOM).toBe(true);
     type(view, 'Год закрыт');
     await emitCoreEvent('window:close-requested', { sessionEnd: false });

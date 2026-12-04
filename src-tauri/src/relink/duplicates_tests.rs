@@ -423,7 +423,9 @@ fn answer_between_unkeyed_and_keyed_clarifies_new_notes() {
                 .expect("ответ");
             });
             // Ответ либо выполнен целиком, либо ждёт возврата ключей.
-            while !thread.is_finished() && shared.relink.duplicates().waiting() == 0 {
+            while !thread.is_finished()
+                && shared.relink.duplicates().keying_and_answer_waits().1 == 0
+            {
                 std::thread::yield_now();
             }
             *slot.lock().expect("ответ") = Some(thread);
@@ -456,53 +458,56 @@ fn panic_between_unkeyed_and_keyed_does_not_hang() {
     files.push(("Альфа/План.md", "# План\n"));
     files.push(("Третьи/00.md", "[[Итог]]\n"));
     files.push(("Альфа/Итог.md", "# Итог\n"));
-    let f = Arc::new(fixture(&files, RenameLinks::Ask, true));
+    let f = fixture(&files, RenameLinks::Ask, true);
 
     f.create_outside(&["Бета/Встреча.md"]);
     let pending = f.window.wait(event::LINKS_PENDING);
     f.window.clear();
 
-    f.open
-        .relink
-        .duplicates()
-        .set_between(crate::commands::BetweenHook(Box::new(|| {
-            panic!("паника в шве (тест)");
-        })));
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        f.create_outside(&["Бета/План.md"]);
-    }));
-
-    // Предел меньше `KEYING_WAIT` (5 с): иначе неснятый `keying` прятался бы
-    // за таймаутом ожидания ключей и тест проходил бы (ревью QA 0.2-6.2б).
-    let in_time = |what: &'static str, job: Box<dyn FnOnce() + Send>| {
-        let (done, wait) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            job();
-            let _ = done.send(());
-        });
-        assert!(
-            wait.recv_timeout(Duration::from_secs(3)).is_ok(),
-            "{what} завис или ждал снятия keying"
-        );
-    };
-    let token = pending["token"].as_str().expect("знак").to_owned();
-    let g = Arc::clone(&f);
-    in_time(
-        "ответ «Уточнить»",
-        Box::new(move || g.answer(&token, true).expect("ответ")),
+    let duplicates = f.open.relink.duplicates();
+    let open = Arc::downgrade(&f.open);
+    let before_panic = Arc::new(OnceLock::new());
+    let at_hook = Arc::clone(&before_panic);
+    duplicates.set_between(crate::commands::BetweenHook(Box::new(move || {
+        let open = open.upgrade().expect("хранилище открыто");
+        at_hook
+            .set(open.relink.duplicates().keying_and_answer_waits())
+            .expect("один вызов шва");
+        panic!("паника в шве (тест)");
+    })));
+    f.create_outside(&["Бета/План.md"]);
+    assert_eq!(
+        before_panic.get(),
+        Some(&(true, 0)),
+        "паника при подсчёте ключей"
+    );
+    assert_eq!(
+        duplicates.keying_and_answer_waits(),
+        (false, 0),
+        "паника сняла keying"
+    );
+    f.answer(pending["token"].as_str().expect("знак"), true)
+        .expect("ответ");
+    assert_eq!(
+        duplicates.keying_and_answer_waits(),
+        (false, 0),
+        "ответ не входил в KEYING_WAIT"
     );
     let updated = f.window.wait(event::LINKS_UPDATED);
+    assert_eq!(updated["reason"], json!("duplicate"));
     assert_eq!(updated["updated"], json!(22), "вместе с новой заметкой");
+    assert_eq!(updated["failed"], json!([]));
+    for (rel, _) in &refs {
+        assert_eq!(f.read(rel), "[[Альфа/Встреча]]\n", "{rel}");
+    }
     assert_eq!(f.read("Другие/00.md"), "[[Альфа/План]]\n");
 
     f.window.clear();
-    let g = Arc::clone(&f);
-    in_time(
-        "событие наблюдателя",
-        Box::new(move || g.create_outside(&["Бета/Итог.md"])),
-    );
+    f.create_outside(&["Бета/Итог.md"]);
     let updated = f.window.wait(event::LINKS_UPDATED);
+    assert_eq!(updated["reason"], json!("duplicate"));
     assert_eq!(updated["updated"], json!(1));
+    assert_eq!(updated["failed"], json!([]));
     assert_eq!(f.read("Третьи/00.md"), "[[Альфа/Итог]]\n");
 }
 
