@@ -734,13 +734,35 @@ describe('сценарий выпуска 0.1: от первого запуск�
 
   it('С3.3: заметка во втором хранилище — ввод сохранён до выхода из программы', async () => {
     const b = browser();
+    // Предыдущий шаг поднял «Рабочую базу». Возвращаемся в «Архив» через меню приложения.
+    await switchToWindowWith(b, switcherLabel('Рабочая база'), 2);
+    await b.$(switcherLabel('Рабочая база')).click();
+    await b.$('[role="menu"]').waitForDisplayed({ timeout: 5_000 });
+    await clickMenuItem(b, 'Архив');
     await switchToWindowWith(b, switcherLabel('Архив'), 2);
     await createInRoot(b, 'Новая заметка');
     await commitName(b, 'Итоги года');
-    await waitForFile(path.join(archive, 'Итоги года.md'));
+    const file = path.join(archive, 'Итоги года.md');
+    await waitForFile(file);
+    await b.waitUntil(async () => (await headerPath(b)) === 'Итоги года', {
+      timeout: 5_000,
+      timeoutMsg: 'В окне «Архив» не открылась заметка «Итоги года»',
+    });
     await b.$(TEXT).click();
+    const target = await b.execute((editor, vault) => ({
+      vault: document.querySelector(vault)?.getAttribute('aria-label'),
+      note: document.querySelector('nav[aria-label="Путь к заметке"]')?.textContent?.trim(),
+      focusedWindow: document.hasFocus(),
+      focusedEditor: document.activeElement?.matches(editor),
+    }), TEXT, switcherLabel('Архив'));
+    expect(target).toEqual({ vault: 'Хранилище «Архив»', note: 'Итоги года', focusedWindow: true, focusedEditor: true });
     await b.keys('Год закрыт');
-    await waitForContent(path.join(archive, 'Итоги года.md'), 'Год закрыт');
+    await b.waitUntil(async () => (await editorText(b)) === 'Год закрыт', {
+      timeout: 5_000,
+      timeoutMsg: 'Редактор заметки «Итоги года» не получил текст «Год закрыт»',
+    });
+    await waitForContent(file, 'Год закрыт');
+    expect(readFileSync(file)).toEqual(Buffer.from('Год закрыт', 'utf8'));
     await b.waitUntil(async () => (await statusText(b)) === 'Сохранено', { timeout: 5_000 });
     await shot(b, 'archive-note');
   });
