@@ -28,7 +28,7 @@
     renaming: VaultPath;
     save: (fullName: string) => Promise<string | null>;
     /** Поле закрыто: имя сохранено или правка отменена. */
-    onDone: () => void;
+    onDone: (restoreFocus: boolean) => void;
     variant?: 'row' | 'title';
   } = $props();
 
@@ -49,7 +49,7 @@
   function close() {
     if (closed) return;
     closed = true;
-    onDone();
+    onDone(document.activeElement === input || document.activeElement === document.body);
   }
 
   async function commit(fromBlur: boolean) {
