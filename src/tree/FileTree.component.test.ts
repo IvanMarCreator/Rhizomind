@@ -323,6 +323,7 @@ describe('С3.2: переименование (F2) с проверкой име�
     await waitFor(() => expect(screen.queryByRole('textbox')).toBeNull());
     expect(commands(calls, 'entry_rename')).toEqual([{ path: ['Заметка 2.md'], new_name: 'Встреча 03.11.md' }]);
     expect(host.entryRenamed).toHaveBeenCalledWith(['Заметка 2.md'], ['Встреча 03.11.md']);
+    await waitFor(() => expect(document.activeElement === tree).toBe(true));
     expect(rowNames(tree)).toContain('Встреча 03.11');
     expect(rowNames(tree)).not.toContain('Заметка 2');
   });
@@ -392,6 +393,7 @@ describe('С3.2: переименование (F2) с проверкой име�
     await type('Другое');
     await fireEvent.keyDown(nameField(), { key: 'Escape' });
     expect(screen.queryByRole('textbox')).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('tree'));
 
     await fireEvent.keyDown(screen.getByRole('tree'), { key: 'F2' });
     await fireEvent.keyDown(nameField(), { key: 'Enter' });
