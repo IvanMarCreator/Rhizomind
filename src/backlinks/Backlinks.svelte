@@ -75,10 +75,15 @@
           else stops.push(stop);
         })
         .catch(() => undefined);
-    keep(onCoreEvent('index:changed', () => view.refresh()));
-    keep(onCoreEvent('index:status', (status) => view.indexStatus(status)));
+    void Promise.all([
+      keep(onCoreEvent('index:changed', () => view.refresh())),
+      keep(onCoreEvent('index:status', (status) => view.indexStatus(status))),
+    ]).then(() => {
+      if (!disposed) view.connect();
+    });
     return () => {
       disposed = true;
+      view.show(null);
       for (const stop of stops) stop();
     };
   });
