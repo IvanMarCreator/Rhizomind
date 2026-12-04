@@ -33,6 +33,7 @@ import { applicationPath, startApp, type Session } from '../e2e/driver.ts';
 import { openFromTree, showView } from '../e2e/kt1.ts';
 import { saveScreenshot } from '../e2e/screenshot.ts';
 import { openFromManager, type TreeOpen } from './open-window.ts';
+import { atParagraphEnd, middleParagraphs, selectMiddleParagraph, type ParagraphLocations } from './middle-caret.ts';
 import { activeBacklink, armProbe, collectProbe, diagnoseBacklink, finishProbe } from './probe.ts';
 import { median, ms, nth, renderTable, summarize, type Measured } from './stats.ts';
 import { LONG_LINES, LONG_MARKER, LONG_TITLE, NOTES, SEED, prepareVault, removeVault, type PerfVault } from './vault.ts';
@@ -79,7 +80,7 @@ async function openNote(browser: WebdriverIO.Browser, query: string, title: stri
 }
 
 /** Каретка: конец, начало или середина длинной заметки (строка без ссылок, в конце строки). */
-async function placeCaret(browser: WebdriverIO.Browser, where: 'конец' | 'начало' | 'середина'): Promise<void> {
+async function placeCaret(browser: WebdriverIO.Browser, where: 'конец' | 'начало' | 'середина', paragraphs: ParagraphLocations): Promise<void> {
   // Геометрический центр полотна может оказаться кнопкой встраивания.
   await browser.execute(() => {
     if (document.querySelector('dialog[open], [aria-modal="true"]')) throw new Error('Перед набором открыт диалог');
@@ -88,30 +89,9 @@ async function placeCaret(browser: WebdriverIO.Browser, where: 'конец' | '�
   if (where === 'конец') await browser.keys(['Control', 'End']);
   else if (where === 'начало') await browser.keys(['Control', 'Home']);
   else {
-    // Строку в середине выбирает окно, щелчок — по координатам: CodeMirror
-    // перерисовывает строки после прокрутки, пометка атрибутом не доживает до щелчка.
-    const point = await browser.execute(async () => {
-      // Прокручивается ближайший предок текста с прокруткой (не обязательно .cm-scroller).
-      let scroller = document.querySelector<HTMLElement>('.cm-content');
-      while (scroller && !(scroller.scrollHeight > scroller.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(scroller).overflowY))) {
-        scroller = scroller.parentElement;
-      }
-      if (!scroller) throw new Error('нет прокручиваемого предка у текста заметки');
-      scroller.scrollTop = (scroller.scrollHeight - scroller.clientHeight) / 2;
-      for (let i = 0; i < 4; i++) await new Promise((r) => requestAnimationFrame(r));
-      const rect = scroller.getBoundingClientRect();
-      const box = { top: Math.max(rect.top, 0), bottom: Math.min(rect.bottom, window.innerHeight) };
-      const centre = (box.top + box.bottom) / 2;
-      const lines = [...document.querySelectorAll<HTMLElement>('.cm-line')]
-        .map((line) => ({ rect: line.getBoundingClientRect(), text: line.textContent ?? '', links: line.querySelector('a, button, [class*="link"], [contenteditable="false"]') }))
-        .filter(({ rect, text, links }) => rect.top > box.top && rect.bottom < box.bottom && text.length > 10 && !links && !/[[\]()<>`#*_|]|http/.test(text))
-        .sort((a, b) => Math.abs(a.rect.top - centre) - Math.abs(b.rect.top - centre));
-      const line = lines[0];
-      if (!line) throw new Error('нет подходящей строки в середине заметки');
-      return { x: Math.round(line.rect.left + 4), y: Math.round(line.rect.top + line.rect.height / 2) };
-    });
-    await browser.action('pointer').move({ x: point.x, y: point.y, origin: 'viewport' }).down().up().perform();
+    const text = await browser.execute(selectMiddleParagraph, paragraphs);
     await browser.keys('End');
+    expect(await browser.execute(atParagraphEnd, text), 'каретка в конце выбранного абзаца в середине заметки').toBe(true);
   }
   const editing = await browser.execute(() => document.activeElement?.matches('.cm-content[contenteditable="true"]') === true);
   expect(editing, `Каретка вне редактора: ${where}`).toBe(true);
@@ -119,10 +99,12 @@ async function placeCaret(browser: WebdriverIO.Browser, where: 'конец' | '�
 
 describe(`С9.5: хранилище из ${NOTES} заметок`, () => {
   let vault: PerfVault;
+  let paragraphs: ParagraphLocations;
   let session: Session | undefined;
 
   beforeAll(() => {
     vault = prepareVault();
+    paragraphs = middleParagraphs(readFileSync(path.join(vault.root, `${LONG_TITLE}.md`), 'utf8'));
     log(`хранилище: ${vault.root}; ${NOTES} заметок (зерно ${SEED}), записей в корне ${vault.rootEntries}; генерация ${vault.generateMs} мс`);
     log(`запросы быстрого перехода: ${vault.queries.join(', ')}`);
     environment = {
@@ -249,7 +231,7 @@ describe(`С9.5: хранилище из ${NOTES} заметок`, () => {
       const latencies: number[] = [];
       const burstLatencies: number[] = [];
       for (const where of ['конец', 'начало', 'середина'] as const) {
-        await placeCaret(browser, where);
+        await placeCaret(browser, where, paragraphs);
         await armProbe(browser, 'editor');
         for (let i = 0; i < SINGLE_KEYS; i++) {
           await browser.keys(TYPED.charAt(i % TYPED.length));
@@ -316,7 +298,7 @@ describe(`С9.5: хранилище из ${NOTES} заметок`, () => {
       for (let r = 0; r < TYPING_REPEATS; r++) {
         const latencies: number[] = [];
         for (const where of ['конец', 'начало', 'середина'] as const) {
-          await placeCaret(b, where);
+          await placeCaret(b, where, paragraphs);
           expect(await state()).toBe(linked ? 'present' : 'absent');
           await armProbe(b, 'editor');
           linked = !linked;
