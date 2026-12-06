@@ -1,18 +1,6 @@
-# Замеры ядра (задача 0.2-7.1, С2-8.3): индекс, запросы окна,
-# NoteList::replace_notes, переписывание ссылок (план и выполнение; «узел» и
-# папка на 1 000 заметок через команды — от ответа до links:updated) — тесты Rust
-# `perf_` в выпускной сборке, медиана 5 повторов, по одному тесту.
-# - push в любую ветку — 10 000 заметок, пределы С2-8.3 проверяются (тест
-#   падает с понятным сообщением);
-# - запуск вручную (workflow_dispatch, перед контрольными точками) — ещё и
-#   50 000 (цифры и превышения — в отчёт, без падения: окончательно — 0.5).
-# Отдельное задание, а не шаг verify: нарушенный предел не останавливает
-# сборку, сценарные тесты и замеры окна. Цифры — пометками прогона
-# (::notice / ::error), их видно без входа в GitHub (API пометок проверки).
-# Только Windows: С2-8.3 проверяет пределы на windows-latest, Linux — справочно.
-# Без секретов и сторонних сервисов; права только на чтение кода.
-# Все actions закреплены по SHA коммита (ADR 0009); версия — в комментарии.
-name: perf-core
+# Диагностическая ветка PR №7. Штатный тест команды на пяти свежих хранилищах 10k.
+# Строки RELINK_PHASE в журнале содержат времена фаз; критерии задаёт сам тест.
+name: perf-core-relink-phases
 
 on:
   push:
@@ -27,9 +15,9 @@ env:
 
 jobs:
   perf-core:
-    name: perf-core (windows-latest)
+    name: Профиль переименования (Windows 10k)
     runs-on: windows-latest
-    timeout-minutes: 120  # холодный кэш Rust ~25 мин; 50 000 — ещё ~20 мин
+    timeout-minutes: 120
     steps:
       - name: Получить код
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,8 +47,12 @@ jobs:
           npm ci
           npm run build:ui
 
-      - name: Замеры ядра
+      - name: Измерить пять переименований и переносов с фазами
         shell: bash
         env:
-          RHIZOMIND_PERF_50K: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
-        run: cargo test -p rhizomind --release --locked --lib -- --ignored --nocapture --test-threads=1 perf_
+          RHIZOMIND_RELINK_PHASES: '1'
+          RHIZOMIND_PERF_50K: '0'
+        run: |
+          set -o pipefail
+          cargo test -p rhizomind --release --locked --lib -- --exact commands::note_list_perf::perf_relink_rename_move_via_commands --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/relink-phases.log"
+          test "$(grep -c 'RELINK_PHASE {' "$RUNNER_TEMP/relink-phases.log")" -eq 10

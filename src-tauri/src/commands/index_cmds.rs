@@ -466,7 +466,7 @@ impl WindowIndex {
             .into_iter()
             .map(|path| {
                 let entry = if readable {
-                    read_current_document(vault, &path).ok()
+                    relink_phase!("index.read_document", read_current_document(vault, &path)).ok()
                 } else {
                     None
                 };
@@ -474,10 +474,12 @@ impl WindowIndex {
             })
             .collect();
         {
-            let mut index = self.write();
+            let mut index = relink_phase!("index.write_lock", self.write());
             for (path, entry) in read {
                 match entry {
-                    Some(entry) => index.upsert_document(path, entry),
+                    Some(entry) => {
+                        relink_phase!("index.upsert", index.upsert_document(path, entry))
+                    }
                     None => index.remove(&path),
                 }
             }

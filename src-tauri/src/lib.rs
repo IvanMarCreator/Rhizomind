@@ -17,6 +17,16 @@ compile_error!(
      Собирайте через `npm run build` или `npm run package:*`."
 );
 
+#[cfg(test)]
+mod relink_probe;
+macro_rules! relink_phase {
+    ($label:literal, $expr:expr) => {{
+        #[cfg(test)]
+        let _phase_timer = crate::relink_probe::Scope::new($label);
+        $expr
+    }};
+}
+
 pub mod security;
 pub mod webview_traces;
 

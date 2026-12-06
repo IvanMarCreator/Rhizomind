@@ -489,6 +489,7 @@ fn perf_relink_rename_move_via_commands() {
             // Ответ пользователя (вызов команды) → `links:updated`: время в
             // мс; переписаны все заметки плана, сбоев нет.
             let answer = |what: &str, command: &str, request: Value, expected: u32| -> f64 {
+                crate::relink_probe::begin();
                 let start = Instant::now();
                 let reply = invoke(&w, command, json!({ "request": request }));
                 let (at, payload) = updated_rx
@@ -496,7 +497,9 @@ fn perf_relink_rename_move_via_commands() {
                     .unwrap_or_else(|_| panic!("{what}: нет links:updated, ответ {reply}"));
                 assert_eq!(payload["updated"], json!(expected), "{what}: {payload}");
                 assert_eq!(payload["failed"], json!([]), "{what}: {payload}");
-                ms(at - start)
+                let elapsed = ms(at - start);
+                crate::relink_probe::report(repeat, what, elapsed);
+                elapsed
             };
 
             let plan = relink_preview(

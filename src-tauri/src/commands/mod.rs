@@ -196,14 +196,17 @@ impl OpenVault {
     pub fn apply_own(&self, changes: &[TreeChange]) {
         let vault = &self.vault;
         let mut update = IndexUpdate::default();
-        let writer = self.note_update_guard();
-        self.write_notes().apply_observed(
-            changes,
-            &|path| vault.note_created_ms(path),
-            &mut |list, change| update.before(list, change),
+        let writer = relink_phase!("own.writer_lock", self.note_update_guard());
+        relink_phase!(
+            "own.list",
+            self.write_notes().apply_observed(
+                changes,
+                &|path| vault.note_created_ms(path),
+                &mut |list, change| update.before(list, change),
+            )
         );
         drop(writer);
-        self.index.update(vault, update);
+        relink_phase!("own.index", self.index.update(vault, update));
     }
 
     /// Пишет `index.json` сразу — при закрытии окна после записи заметок
