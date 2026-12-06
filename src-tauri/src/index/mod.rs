@@ -48,6 +48,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use build::read_current_entry;
 pub use build::{read_entry, rebuild};
 pub use memory::VaultIndex;
 

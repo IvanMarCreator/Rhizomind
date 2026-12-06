@@ -25,6 +25,7 @@
 //! `incremental_equals_rebuild`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::events::TreeChange;
 use super::types::{EntryKind, VaultPath};
@@ -54,7 +55,7 @@ pub struct NoteList {
     /// Ключ пути → путь (как на диске или как прислала команда) и дата
     /// создания.
     notes: BTreeMap<PathKey, Note>,
-    links: Links,
+    links: Arc<Links>,
     switcher: Switcher,
 }
 
@@ -77,8 +78,7 @@ impl NoteList {
         self.rebuild();
     }
 
-    /// Заметки списка с датой создания — копия для отдельного списка
-    /// ссылок (выполнение плана переписывания без замка, 0.2-4.6).
+    /// Пути и даты создания для планирования внешних переименований и разбора тёзок.
     pub fn note_refs(&self) -> Vec<NoteRef> {
         self.notes
             .values()
@@ -92,6 +92,12 @@ impl NoteList {
     /// Разрешение ссылок.
     pub fn links(&self) -> &Links {
         &self.links
+    }
+
+    /// Текущие правила разрешения ссылок для выполнения плана без замка списка.
+    /// Изменения дерева видны в следующем снимке.
+    pub fn links_snapshot(&self) -> Arc<Links> {
+        Arc::clone(&self.links)
     }
 
     /// Быстрый переход.
@@ -327,7 +333,7 @@ impl NoteList {
             .iter()
             .map(|(pos, note)| (*pos, note.path.clone()))
             .collect();
-        self.links.splice(&removed_at, added);
+        Arc::make_mut(&mut self.links).splice(&removed_at, added);
         self.switcher.splice(&removed_at, paths, self.links.ranks());
     }
 
@@ -342,7 +348,7 @@ impl NoteList {
             .collect();
         self.switcher
             .replace_notes(notes.iter().map(|n| n.path.clone()).collect());
-        self.links.replace_notes(notes);
+        self.links = Arc::new(Links::new(notes));
     }
 }
 
@@ -448,6 +454,45 @@ mod tests {
         assert!(index.apply(std::slice::from_ref(&renamed), NOW));
         assert!(!index.apply(std::slice::from_ref(&renamed), NOW));
         assert_eq!(paths(&index), vec![vp("есть.md")]);
+    }
+
+    #[test]
+    fn link_snapshots_follow_observed_renames_and_rebuilds() {
+        let source = vp("Б/Источник.md");
+        let first = vp("А/Ёлка.md");
+        let local = vp("Б/е\u{308}лка.md");
+        let renamed = vp("Б/Сосна.md");
+        let mut list = NoteList::new(vec![note("А/Ёлка.md", 2), note("Б/е\u{308}лка.md", 1)]);
+        let resolve = |links: &Links| links.resolve(&source, "Ёлка").unwrap();
+        let before = list.links_snapshot();
+        assert!(Arc::ptr_eq(&before, &list.links_snapshot()));
+        assert_eq!(
+            before.candidates("Ёлка"),
+            vec![local.clone(), first.clone()]
+        );
+        assert_eq!(resolve(&before), Some(local.clone()));
+
+        list.apply(
+            &[TreeChange::Renamed {
+                from: local.clone(),
+                to: renamed.clone(),
+            }],
+            NOW,
+        );
+        let after = list.links_snapshot();
+        assert_eq!(resolve(&before), Some(local.clone()));
+        assert_eq!(resolve(&after), Some(first.clone()));
+        assert_eq!(resolve(&after), resolve(&Links::new(list.note_refs())));
+        assert_eq!(
+            after.resolve(&source, "Сосна").unwrap(),
+            Some(renamed.clone())
+        );
+
+        list.replace(vec![note("Б/е\u{308}лка.md", 3)]);
+        assert_eq!(resolve(&after), Some(first));
+        assert_eq!(after.resolve(&source, "Сосна").unwrap(), Some(renamed));
+        assert_eq!(resolve(&list.links_snapshot()), Some(local));
+        assert_eq!(list.links().resolve(&source, "Сосна").unwrap(), None);
     }
 
     #[test]

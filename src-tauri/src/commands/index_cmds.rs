@@ -38,8 +38,8 @@ use super::types::VaultPath;
 use super::{Core, OpenVault, blocking, checked_path};
 use crate::events::{Emit, send};
 use crate::index::store::{self, IndexStore, Load, WriteOutcome};
-use crate::index::{BacklinkSource, LinkSite, NoteEntry, VaultIndex, read_entry};
-use crate::vault::{NoteRef, Vault};
+use crate::index::{BacklinkSource, LinkSite, NoteEntry, VaultIndex, read_current_entry};
+use crate::vault::Vault;
 
 /// Состояние индекса хранилища.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -464,16 +464,15 @@ impl WindowIndex {
                 }
             }
         }
+        let readable = reads.is_empty() || vault.read_settings().is_ok();
         let read: Vec<(VaultPath, Option<NoteEntry>)> = reads
             .into_iter()
             .map(|path| {
-                let entry = vault.note_created_ms(&path).and_then(|created_ms| {
-                    let note = NoteRef {
-                        path: path.clone(),
-                        created_ms,
-                    };
-                    read_entry(vault, &note).ok()
-                });
+                let entry = if readable {
+                    read_current_entry(vault, &path).ok()
+                } else {
+                    None
+                };
                 (path, entry)
             })
             .collect();
