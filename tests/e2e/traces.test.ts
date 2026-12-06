@@ -37,6 +37,7 @@ import {
 import { connect } from 'node:net';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { descendants, livingInstances, processes, sameInstance, type ProcessInfo } from '../../tools/traces/processes.ts';
 import { checkRegistryChanges, diffRegistry, findMarkers, parseRegExport, summarize, type RegExport } from '../../tools/traces/registry.ts';
 import { applicationPath } from './driver.ts';
 
@@ -291,44 +292,6 @@ function filesIn(dir: string): string[] {
     .map((e) => path.relative(dir, path.join(e.parentPath, e.name)));
 }
 
-// --- процессы --------------------------------------------------------------
-
-interface ProcessInfo {
-  ProcessId: number;
-  ParentProcessId: number;
-  Name: string;
-  CommandLine: string | null;
-}
-
-function processes(): ProcessInfo[] {
-  const out = execFileSync(
-    'powershell',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress',
-    ],
-    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
-  );
-  return JSON.parse(out) as ProcessInfo[];
-}
-
-function descendants(root: number, all: ProcessInfo[]): ProcessInfo[] {
-  const tree: ProcessInfo[] = [];
-  const queue = [root];
-  while (queue.length > 0) {
-    const parent = queue.shift();
-    for (const p of all) {
-      if (p.ParentProcessId === parent && !tree.includes(p)) {
-        tree.push(p);
-        queue.push(p.ProcessId);
-      }
-    }
-  }
-  return tree;
-}
-
 function portIsOpen(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = connect(port, '127.0.0.1');
@@ -537,9 +500,15 @@ describe.skipIf(!isWindows)('следы и флаги выпускной сбо�
         .map((n) => path.join(temp, n))[0],
     );
     dataDirReal = real(dataDir);
-    browser = await waitFor('процесс браузера WebView2', 30_000, () =>
-      processes().find((p) => p.ParentProcessId === pid && p.Name.toLowerCase() === 'msedgewebview2.exe'),
-    );
+    const initial = await waitFor('процесс браузера WebView2', 30_000, () => {
+      const all = processes();
+      const root = all.find((p) => p.ProcessId === pid);
+      if (!root) return;
+      const children = descendants(root, all);
+      const webview = children.find((p) => p.ParentProcessId === pid && p.Name.toLowerCase() === 'msedgewebview2.exe');
+      if (webview) return { root, children, webview };
+    });
+    browser = initial.webview;
     // Движок поднимает процессы не сразу: даём ему поработать.
     await new Promise((r) => setTimeout(r, 5000));
     if (vaultScenario) {
@@ -575,7 +544,9 @@ describe.skipIf(!isWindows)('следы и флаги выпускной сбо�
       );
       console.log('переименование снаружи: ссылки обновлены без вопроса');
     }
-    engine = descendants(pid, processes());
+    // У раннего потомка к этому моменту уже может завершиться родитель.
+    const later = descendants(initial.root, processes());
+    engine = initial.children.concat(later.filter((p) => !initial.children.some((e) => sameInstance(e, p))));
     during = snapshot(roots);
   }, 300_000);
 
@@ -650,10 +621,10 @@ describe.skipIf(!isWindows)('следы и флаги выпускной сбо�
     // норма ручного аудита (docs/security/network-audit.md): «процессы
     // Rhizomind живы через 30 с — нарушение».
     const exited = Date.now();
-    const engineAlive = () => processes().filter((p) => engine.some((e) => e.ProcessId === p.ProcessId && e.Name === p.Name));
+    const engineAlive = () => livingInstances(engine, processes());
     const describeProcess = (p: ProcessInfo) => {
-      const type = /--type=([\w-]+)/.exec(engine.find((e) => e.ProcessId === p.ProcessId)?.CommandLine ?? '')?.[1] ?? 'browser';
-      return `${p.ProcessId} ${p.Name} (${type})`;
+      const type = /--type=([\w-]+)/.exec(p.CommandLine ?? '')?.[1] ?? (browser && sameInstance(p, browser) ? 'browser' : 'потомок');
+      return `${p.ProcessId} ${p.Name} (${type}, PPID=${p.ParentProcessId}, FILETIME=${p.Created})`;
     };
     const lingering = engineAlive().map(describeProcess);
     let alive = lingering;
