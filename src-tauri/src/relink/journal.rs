@@ -144,50 +144,87 @@ enum Mark<S> {
     Done(usize),
 }
 
+fn push_mark(lines: &mut Vec<u8>, mark: &Mark<&str>) -> CoreResult<()> {
+    serde_json::to_writer(&mut *lines, mark).map_err(|_| CoreError::new(ErrorCode::IoFailed))?;
+    lines.push(b'\n');
+    Ok(())
+}
+
 /// Журнал, открытый для отметок.
 #[derive(Debug)]
 pub struct Writer {
     file: std::sync::Mutex<Option<ServiceAppend>>,
     #[cfg(test)]
     mark_bytes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    mark_syncs: std::sync::atomic::AtomicUsize,
 }
 
 impl Writer {
     /// Запись заметки `note` начата: хэши прочитанного и нового содержимого.
     /// Сбрасывается на диск до возврата — до замены файла заметки.
     pub fn started(&self, note: usize, before: &str, after: &str) -> CoreResult<()> {
-        self.mark(
-            &Mark::Start(StartMark {
-                note,
-                before,
-                after,
-            }),
-            true,
-        )
+        self.started_together([(note, before, after)])
     }
 
-    /// Заметка `note` готова. Без сброса на диск; ошибка не важна (доделка
-    /// сверит хэши).
+    /// Сохраняет каждую готовую пару хэшей прежней отдельной строкой v1.
+    /// Один успешный сброс общего дескриптора подтверждает все эти строки.
+    pub(super) fn started_together<'a>(
+        &self,
+        starts: impl IntoIterator<Item = (usize, &'a str, &'a str)>,
+    ) -> CoreResult<()> {
+        let mut lines = Vec::new();
+        for (note, before, after) in starts {
+            push_mark(
+                &mut lines,
+                &Mark::Start(StartMark {
+                    note,
+                    before,
+                    after,
+                }),
+            )?;
+        }
+        if lines.is_empty() {
+            return Ok(());
+        }
+        self.append(&lines, true)
+    }
+
+    /// Заметка готова. Сбой отметки восстанавливается по хэшам.
     pub fn done(&self, note: usize) {
-        let _ = self.mark(&Mark::<&str>::Done(note), false);
+        let mut line = Vec::new();
+        if push_mark(&mut line, &Mark::Done(note)).is_ok() {
+            let _ = self.append(&line, false);
+        }
     }
 
-    fn mark(&self, mark: &Mark<&str>, sync: bool) -> CoreResult<()> {
-        let mut line = serde_json::to_vec(mark).map_err(|_| CoreError::new(ErrorCode::IoFailed))?;
-        line.push(b'\n');
-        // Одна целая строка и её sync под одним замком для обеих заметок.
+    fn append(&self, line: &[u8], sync: bool) -> CoreResult<()> {
         // После частичной записи дописывать нельзя до восстановления хвоста.
         let mut file = self.file.lock().unwrap_or_else(|err| err.into_inner());
         let stream = file
             .as_mut()
             .ok_or_else(|| CoreError::new(ErrorCode::IoFailed))?;
-        if let Err(error) = stream.append(&line, sync) {
+        if let Err(error) = stream.append(line, sync) {
             *file = None;
             return Err(error);
         }
         #[cfg(test)]
+        if sync {
+            self.mark_syncs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(test)]
         self.mark_bytes
             .fetch_add(line.len(), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if sync {
+            drop(file);
+            AFTER_START_SYNC.with(|hook| {
+                if let Some(run) = hook.take() {
+                    run()
+                }
+            });
+        }
         Ok(())
     }
 }
@@ -197,6 +234,7 @@ impl Drop for Writer {
     fn drop(&mut self) {
         // Учёт замера — в потоке владельца журнала, включая строки помощника.
         count(*self.mark_bytes.get_mut());
+        LAST_SYNCS.with(|s| s.set(*self.mark_syncs.get_mut()));
     }
 }
 
@@ -253,6 +291,8 @@ fn open_writer(vault: &Vault) -> CoreResult<Writer> {
         file: std::sync::Mutex::new(Some(vault.open_service_append(FILE)?)),
         #[cfg(test)]
         mark_bytes: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        mark_syncs: std::sync::atomic::AtomicUsize::new(0),
     })
 }
 
@@ -330,6 +370,8 @@ pub fn remove(vault: &Vault) -> CoreResult<()> {
 
 #[cfg(test)]
 thread_local! {
+    static AFTER_START_SYNC: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static LAST_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BYTES_WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -338,6 +380,16 @@ fn count(bytes: usize) {
     #[cfg(test)]
     BYTES_WRITTEN.with(|cell| cell.set(cell.get() + bytes as u64));
     let _ = bytes;
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn after_start_sync(hook: impl FnOnce() + 'static) {
+    AFTER_START_SYNC.with(|cell| cell.set(Some(Box::new(hook))));
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn last_sync_count() -> usize {
+    LAST_SYNCS.with(std::cell::Cell::get)
 }
 
 /// Сбрасывает счётчик записанного в журнал (замер).

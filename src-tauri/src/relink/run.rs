@@ -44,8 +44,8 @@ use std::collections::HashMap;
 use super::journal::{self, Read, Started, Writer};
 use super::{NotePlan, PlannedLink, RelinkPlan, rewrite};
 use crate::commands::{
-    ErrorCode, FileVersion, PathRename, RelinkFailure, RelinkFailureReason, RelinkOutcome,
-    RelinkToken, Settings, VaultPath,
+    CoreError, CoreResult, ErrorCode, FileVersion, PathRename, RelinkFailure, RelinkFailureReason,
+    RelinkOutcome, RelinkToken, Settings, VaultPath,
 };
 use crate::links::{Links, NotesView};
 use crate::markdown::WikiLink;
@@ -255,14 +255,17 @@ fn execute(
         .map(|settings| settings.max_edit_size_bytes)
         .unwrap_or_else(|_| Settings::default().max_edit_size_bytes);
     let total = todo.len();
-    let rebuild = |i: usize, byte_limit| {
+    let rebuild = |i: usize, byte_limit, start: &mut StartCallback<'_>| {
         let note = &notes[i];
         let build = |text: &str| {
             rewrite(text, &|link: &WikiLink| {
                 new_target(after, &note.links, &link.target)
             })
         };
-        vault.write_note_rebuilt(&note.path, byte_limit, &build, &mut |before, after| {
+        vault.write_note_rebuilt(&note.path, byte_limit, &build, start)
+    };
+    let single = |i, limit| {
+        rebuild(i, limit, &mut |before, after| {
             writer.started(i, before, after)
         })
     };
@@ -303,12 +306,12 @@ fn execute(
             group.push((next_done, next));
         }
         if group.len() == 1 {
-            if !record(report, writer, i, note, rebuild(i, limit)) {
+            if !record(report, writer, i, note, single(i, limit)) {
                 return false;
             }
             continue;
         }
-        let results = write_group(&group, limit, &rebuild);
+        let results = write_group(&group, limit, writer, &rebuild);
         for (&(position, number), result) in group.iter().zip(results) {
             if position != done {
                 progress(position, total);
@@ -323,6 +326,7 @@ fn execute(
 }
 
 type WriteResult = Result<Rebuilt, RelinkFailureReason>;
+type StartCallback<'a> = dyn FnMut(&str, &str) -> CoreResult<()> + 'a;
 
 // Разные ключи имён исключают одно и то же имя файла NTFS (в том числе по
 // регистру и NFC). Тёзки в разных папках тоже пройдут по очереди.
@@ -342,19 +346,44 @@ const PEER_SOURCE_LIMIT: u64 = 64 * 1024;
 fn write_group(
     group: &[(usize, usize)],
     limit: u64,
-    rebuild: &(impl Fn(usize, u64) -> WriteResult + Sync),
+    writer: &Writer,
+    rebuild: &(impl Fn(usize, u64, &mut StartCallback<'_>) -> WriteResult + Sync),
 ) -> Vec<WriteResult> {
-    let peers = &group[1..];
-    let peer_limit = limit.min(PEER_SOURCE_LIMIT / peers.len() as u64);
-    let (first, attempts) = std::thread::scope(|scope| {
-        let handles: Vec<_> = peers
+    let peer_limit = limit.min(PEER_SOURCE_LIMIT / (group.len() - 1) as u64);
+    let attempts = std::thread::scope(|scope| {
+        let (ready, requests) = std::sync::mpsc::channel();
+        let handles: Vec<_> = group
             .iter()
-            .map(|&(_, i)| {
-                std::thread::Builder::new().spawn_scoped(scope, move || rebuild(i, peer_limit))
+            .enumerate()
+            .map(|(position, &(_, i))| {
+                let max = if position == 0 { limit } else { peer_limit };
+                let mut ready = Some(ready.clone());
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    rebuild(i, max, &mut |before, after| {
+                        let Some(send) = ready.take() else {
+                            // Файл изменился после сброса: новая попытка с новыми хэшами.
+                            return writer.started(i, before, after);
+                        };
+                        StartRequest::confirm(send, i, before, after)
+                    })
+                })
             })
             .collect();
-        let first = rebuild(group[0].1, limit);
-        let attempts: Vec<_> = handles
+        // Каждый файл либо прислал хэши и отпустил sender, либо закончил
+        // работу без замены. Ошибка создания потока также освобождает sender.
+        drop(ready);
+        let batch: Vec<StartRequest> = requests.into_iter().collect();
+        let synced = writer
+            .started_together(
+                batch
+                    .iter()
+                    .map(|r| (r.note, r.before.as_str(), r.after.as_str())),
+            )
+            .is_ok();
+        for request in batch {
+            let _ = request.reply.send(synced);
+        }
+        handles
             .into_iter()
             .map(|handle| {
                 handle.ok().map(|thread| {
@@ -363,19 +392,60 @@ fn write_group(
                         .unwrap_or_else(|err| std::panic::resume_unwind(err))
                 })
             })
-            .collect();
-        (first, attempts)
+            .collect::<Vec<_>>()
     });
-    let mut results = vec![first];
-    for (&(_, i), attempt) in peers.iter().zip(attempts) {
-        let result = match attempt {
-            Some(Err(RelinkFailureReason::TooLarge)) if peer_limit < limit => rebuild(i, limit),
-            Some(result) => result,
-            None => rebuild(i, limit),
+    group
+        .iter()
+        .zip(attempts)
+        .enumerate()
+        .map(|(position, (&(_, i), attempt))| {
+            let oversized_peer = position != 0
+                && peer_limit < limit
+                && matches!(attempt, Some(Err(RelinkFailureReason::TooLarge)));
+            if let Some(result) = attempt
+                && !oversized_peer
+            {
+                return result;
+            }
+            rebuild(i, limit, &mut |before, after| {
+                writer.started(i, before, after)
+            })
+        })
+        .collect()
+}
+
+struct StartRequest {
+    note: usize,
+    before: String,
+    after: String,
+    reply: std::sync::mpsc::Sender<bool>,
+}
+
+impl StartRequest {
+    /// Канал готовности отпускается до ожидания ответа. Когда все участники
+    /// подготовили версию или закончили без записи, координатор собирает пакет.
+    fn confirm(
+        ready: std::sync::mpsc::Sender<Self>,
+        note: usize,
+        before: &str,
+        after: &str,
+    ) -> CoreResult<()> {
+        let (reply, result) = std::sync::mpsc::channel();
+        let request = Self {
+            note,
+            before: before.to_owned(),
+            after: after.to_owned(),
+            reply,
         };
-        results.push(result);
+        ready
+            .send(request)
+            .map_err(|_| CoreError::new(ErrorCode::IoFailed))?;
+        drop(ready);
+        match result.recv() {
+            Ok(true) => Ok(()),
+            _ => Err(CoreError::new(ErrorCode::IoFailed)),
+        }
     }
-    results
 }
 
 fn record(

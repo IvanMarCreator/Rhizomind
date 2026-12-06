@@ -1380,12 +1380,49 @@ impl ServiceFile {
 #[derive(Debug)]
 pub struct ServiceAppend(File);
 
+#[cfg(all(test, windows))]
+thread_local! { static FAIL_JOURNAL_WRITE: std::cell::Cell<Option<AppendFailure>> = const { std::cell::Cell::new(None) }; }
+#[cfg(all(test, windows))]
+#[derive(Clone, Copy)]
+pub(crate) enum AppendFailure {
+    BeforeWrite,
+    DuringBatch,
+    Sync,
+}
+
 impl ServiceAppend {
+    #[cfg(all(test, windows))]
+    pub(crate) fn fail_next_append(failure: AppendFailure) {
+        FAIL_JOURNAL_WRITE.with(|cell| cell.set(Some(failure)));
+    }
     /// Дописывает `bytes` в конец; `sync` — сбросить на диск до возврата.
     pub fn append(&mut self, bytes: &[u8], sync: bool) -> CoreResult<()> {
         use std::io::Write;
+        #[cfg(all(test, windows))]
+        let failure = sync
+            .then(|| FAIL_JOURNAL_WRITE.with(std::cell::Cell::take))
+            .flatten();
+        #[cfg(all(test, windows))]
+        if let Some(AppendFailure::BeforeWrite) = failure {
+            return Err(CoreError::new(ErrorCode::IoFailed));
+        }
+        #[cfg(all(test, windows))]
+        if let Some(AppendFailure::DuringBatch) = failure {
+            let end_of_first = bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .expect("первая отметка");
+            self.0
+                .write_all(&bytes[..(end_of_first + 2).min(bytes.len())])
+                .map_err(io_error)?;
+            return Err(CoreError::new(ErrorCode::IoFailed));
+        }
         self.0.write_all(bytes).map_err(io_error)?;
         if sync {
+            #[cfg(all(test, windows))]
+            if let Some(AppendFailure::Sync) = failure {
+                return Err(CoreError::new(ErrorCode::IoFailed));
+            }
             self.0.sync_data().map_err(io_error)?;
         }
         Ok(())

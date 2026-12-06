@@ -200,6 +200,165 @@ fn file_link(target: &Path, link: &Path) {
 }
 
 #[cfg(windows)]
+fn group_fixture() -> (Fx, RelinkPlan, Vec<PathRename>) {
+    let fx = meeting(&[]);
+    for i in 0..20 {
+        fx.put(&format!("A{i:02}.md"), "[[Встреча]]");
+    }
+    let (plan, renames) = fx.rename(&[("Встреча.md", "Планёрка.md")]);
+    (fx, plan, renames)
+}
+
+#[cfg(windows)]
+#[test]
+fn group_append_errors_keep_every_note_at_its_original_bytes() {
+    use crate::vault::{AppendFailure, ServiceAppend};
+    for failure in [
+        AppendFailure::BeforeWrite,
+        AppendFailure::DuringBatch,
+        AppendFailure::Sync,
+    ] {
+        let (fx, plan, renames) = group_fixture();
+        let before: Vec<_> = plan
+            .notes
+            .iter()
+            .map(|note| fx.text(&note.path.components().join("/")))
+            .collect();
+        ServiceAppend::fail_next_append(failure);
+        let report = fx.run(&plan, &renames);
+        assert!(report.updated.is_empty());
+        assert_eq!(report.failed.len(), plan.note_count());
+        assert!(
+            report
+                .failed
+                .iter()
+                .all(|f| f.reason == RelinkFailureReason::Io)
+        );
+        for (note, original) in plan.notes.iter().zip(before) {
+            assert_eq!(fx.text(&note.path.components().join("/")), original);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn journal_after_partial_batch_reopens_at_last_complete_mark() {
+    use crate::vault::{AppendFailure, ServiceAppend};
+    let (fx, plan, renames) = group_fixture();
+    let writer = journal::start(&fx.vault, &renames, &plan.notes).unwrap();
+    let before = blake3::hash(b"a").to_hex().to_string();
+    let after = blake3::hash(b"b").to_hex().to_string();
+    ServiceAppend::fail_next_append(AppendFailure::DuringBatch);
+    assert!(
+        writer
+            .started_together((0..4).map(|n| (n, before.as_str(), after.as_str())))
+            .is_err()
+    );
+    let partial = std::fs::read(fx.journal()).unwrap();
+    assert_eq!(partial.last(), Some(&b'{'));
+    assert!(writer.started(4, &before, &after).is_err());
+    writer.done(4);
+    drop(writer);
+    assert_eq!(std::fs::read(fx.journal()).unwrap(), partial);
+    let Read::Found(log) = journal::read(&fx.vault) else {
+        panic!("журнал после короткой записи")
+    };
+    assert_eq!(log.started.len(), 1);
+    assert!(log.started.contains_key(&0));
+    let writer = journal::reopen(&fx.vault, &log).unwrap();
+    writer.started(4, &before, &after).unwrap();
+    drop(writer);
+    let Read::Found(log) = journal::read(&fx.vault) else {
+        panic!("починенный журнал")
+    };
+    assert_eq!(log.started.len(), 2);
+    assert!(log.started.contains_key(&4));
+}
+
+#[cfg(windows)]
+#[test]
+fn group_marks_survive_a_stop_before_replacements_and_resume_mixed_states() {
+    let (mut fx, plan, renames) = group_fixture();
+    journal::after_start_sync(|| panic!("остановка после сброса журнала"));
+    let stop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fx.run(&plan, &renames)));
+    assert!(stop.is_err());
+    let Read::Found(log) = journal::read(&fx.vault) else {
+        panic!("журнал после остановки")
+    };
+    assert_eq!(log.started.len(), 4);
+    assert!(log.done.is_empty());
+    for note in &plan.notes[..4] {
+        assert_eq!(fx.text(&note.path.components().join("/")), "[[Встреча]]");
+    }
+    let first = plan.notes[0].path.components().join("/");
+    let edited = plan.notes[3].path.components().join("/");
+    // Состояние после двух отдельных действий до перезапуска: одна замена
+    // уже прошла, другую заметку пользователь поправил снаружи.
+    fx.put(&first, "[[Планёрка]]");
+    fx.put(&edited, "чужая правка [[Встреча]]");
+    fx.reopen();
+    let recovered = fx.resume().expect("доделка");
+    assert_eq!(
+        recovered.failed,
+        [failed(&edited, RelinkFailureReason::Conflict)]
+    );
+    assert_eq!(recovered.updated.len() + 1, plan.note_count());
+    assert_eq!(fx.text(&edited), "чужая правка [[Встреча]]");
+    assert_eq!(fx.text(&first), "[[Планёрка]]");
+    assert!(recovered.retry.notes.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn group_with_gone_unchanged_and_oversized_peers_completes() {
+    let (fx, plan, renames) = group_fixture();
+    let paths: Vec<_> = plan.notes[..4]
+        .iter()
+        .map(|n| n.path.components().join("/"))
+        .collect();
+    std::fs::remove_file(fx.file(&paths[1])).expect("внешнее удаление");
+    fx.put(&paths[2], "пользователь убрал ссылку");
+    let suffix = "x".repeat(96 * 1024);
+    fx.put(&paths[3], format!("[[Встреча]]\n{suffix}"));
+    let report = fx.run(&plan, &renames);
+    assert!(report.failed.is_empty());
+    assert_eq!(report.updated.len() + 2, plan.note_count());
+    assert_eq!(fx.text(&paths[0]), "[[Планёрка]]");
+    assert!(!fx.file(&paths[1]).exists());
+    assert_eq!(fx.text(&paths[2]), "пользователь убрал ссылку");
+    assert_eq!(fx.text(&paths[3]), format!("[[Планёрка]]\n{suffix}"));
+}
+
+#[cfg(windows)]
+#[test]
+fn group_retry_records_hashes_for_the_fresh_external_edit() {
+    let (fx, plan, renames) = group_fixture();
+    let edited = plan.notes[3].path.components().join("/");
+    let abs = fx.file(&edited);
+    journal::after_start_sync(move || std::fs::write(abs, "позже [[Встреча]]").unwrap());
+    crash_after(1);
+    fx.run(&plan, &renames);
+    let Read::Found(log) = journal::read(&fx.vault) else {
+        panic!("журнал перед доделкой")
+    };
+    let pair = &log.started[&3];
+    assert_eq!(pair.len(), 2);
+    assert_eq!(
+        pair[1].before,
+        blake3::hash("позже [[Встреча]]".as_bytes())
+            .to_hex()
+            .to_string()
+    );
+    assert_eq!(
+        pair[1].after,
+        blake3::hash("позже [[Планёрка]]".as_bytes())
+            .to_hex()
+            .to_string()
+    );
+    assert_eq!(fx.text(&edited), "позже [[Планёрка]]");
+}
+
+#[cfg(windows)]
 #[test]
 fn interrupted_parallel_writes_preserve_external_edit_on_resume() {
     let mut fx = meeting(&[]);
@@ -213,6 +372,11 @@ fn interrupted_parallel_writes_preserve_external_edit_on_resume() {
         panic!("после сбоя должен остаться читаемый журнал")
     };
     assert_eq!(journal.started.len(), 4);
+    assert_eq!(
+        journal::last_sync_count(),
+        1,
+        "четыре индивидуальные отметки сброшены вместе"
+    );
     assert!(journal.done.is_empty());
     let edited = plan.notes[3].path.components().join("/");
     assert_eq!(fx.text(&edited), "[[Планёрка]]");
