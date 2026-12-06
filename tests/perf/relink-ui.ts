@@ -41,7 +41,9 @@ export async function readyQuestion(change: DisplayChange, progressRequired: boo
         if (progressRequired && !progress) throw new Error('При переносе не показан ход обновления ссылок');
         const written = Number(/Ссылки обновлены в (\d+) замет/u.exec(current.textContent)?.[1]);
         if (written !== expected) throw new Error(`${question}; ${current.textContent}`);
-        return performance.now() - started;
+        const elapsed = performance.now() - started;
+        if (!progressRequired) window.__rzRelinkWindow?.interval(started, started + elapsed);
+        return elapsed;
       }
     }
   }

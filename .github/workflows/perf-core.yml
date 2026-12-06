@@ -16,7 +16,7 @@ name: perf-core
 
 on:
   push:
-    branches: ["**"]
+    branches-ignore: [codex/qa-relink-window, codex/dec06-relink-window]
   workflow_dispatch:
 
 permissions:

@@ -8,6 +8,8 @@ import { startApp } from '../e2e/driver.ts';
 import { openFromTree, showView } from '../e2e/kt1.ts';
 import { dragRow } from '../e2e/drag-row.ts';
 import { readyQuestion, renameShownInTree, type DisplayChange } from './relink-ui.ts';
+import { watchRenameWindow } from './relink-phases.ts';
+import { descendants, livingInstances, processes, type ProcessInfo } from '../../tools/traces/processes.ts';
 import { enterFromManager, openFromManager, type TreeOpen } from './open-window.ts';
 import { ms, windowRun, type Measured } from './stats.ts';
 import { LONG_TITLE, MOVE_TARGET, prepareVault, removeVault, type PerfVault } from './vault.ts';
@@ -15,6 +17,28 @@ import { LONG_TITLE, MOVE_TARGET, prepareVault, removeVault, type PerfVault } fr
 const count = Number(process.env.RHIZOMIND_PERF_NOTES ?? 10_000);
 if (count !== 10_000 && count !== 50_000) throw new Error('RHIZOMIND_PERF_NOTES: ожидается 10000 или 50000');
 const REPEATS = 3;
+const profileRename = process.platform === 'win32' && count === 10_000 && process.env.RHIZOMIND_RELINK_PROFILE === '1';
+
+const observedProcesses: ProcessInfo[] = [];
+function processCounts() {
+  const rows = processes();
+  const apps = rows.filter((p) => p.Name.toLowerCase() === 'rhizomind.exe');
+  const surviving = livingInstances(observedProcesses, rows);
+  const seen = new Set(surviving.map((p) => p.ProcessId));
+  for (const app of apps) {
+    for (const p of [app, ...descendants(app, rows)]) {
+      if (!seen.has(p.ProcessId)) {
+        seen.add(p.ProcessId);
+        observedProcesses.push({ ...p, CommandLine: null });
+      }
+    }
+  }
+  return {
+    app: apps.length, previouslyObservedAlive: surviving.length, currentTreeSize: seen.size,
+    markedWebview: rows.filter((p) => p.Name.toLowerCase() === 'msedgewebview2.exe' &&
+      /(?:--webview-exe-name="?rhizomind\.exe\b|rhizomind-webview-\d+-)/i.test(p.CommandLine ?? '')).length,
+  };
+}
 const TAG = 'новыйтегзамера';
 const GROUPS = '.backlinks .groups > .group';
 const TAG_ROWS = '.tags .list > li[data-key]';
@@ -149,6 +173,7 @@ async function measureChanges(browser: WebdriverIO.Browser, vault: PerfVault) {
   expect(await nameField.getValue()).toBe(newName);
   await browser.keys('Enter');
   const renamed = { from: hub, to: newName };
+  if (profileRename) await browser.execute(watchRenameWindow);
   const renameMs = await answer(browser, false, renamed, Date.now() + QUESTION_TIMEOUT);
   expect(existsSync(path.join(vault.root, `${newName}.md`))).toBe(true);
   expect(existsSync(path.join(vault.root, `${hub}.md`))).toBe(false);
@@ -158,6 +183,29 @@ async function measureChanges(browser: WebdriverIO.Browser, vault: PerfVault) {
   await browser.waitUntil(() => browser.execute(renameShownInTree, renamed), {
     timeout: QUESTION_TIMEOUT, timeoutMsg: `Дерево не завершило переименование ${hub} → ${newName} перед переносом`,
   });
+  if (profileRename) {
+    const profile = await browser.execute(() => {
+      const windowPhases = window.__rzRelinkWindow?.finish();
+      const transport = window.__rzRelinkProfile.stop();
+      if (!windowPhases || !transport) throw new Error('Нет данных оконного профиля');
+      return { windowPhases, transport };
+    });
+    const { windowPhases, transport } = profile;
+    const directory = path.join(import.meta.dirname, '../../test-results/perf');
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(path.join(directory, `rename-phases-${completedRuns + 1}.json`), JSON.stringify(profile));
+    if (!windowPhases.click || windowPhases.successDom === null || windowPhases.successDom < windowPhases.click ||
+        windowPhases.successDom > windowPhases.frame || transport.dropped ||
+        !transport.spans.some(([kind, name, , end]) => kind === 'command' && name === 'entry_rename' && end !== null) ||
+        !transport.spans.some(([kind, name]) => kind === 'event' && name === 'links:updated')) {
+      throw new Error(`Не все этапы попали в rename-phases-${completedRuns + 1}.json`);
+    }
+    const delta = (t: number | null) => t === null ? null : Math.round(t - windowPhases.click);
+    const key = transport.spans.filter(([, name]) => ['entry_rename', 'links:flush-requested', 'links_flush_done', 'links:updated'].includes(name));
+    console.log('[rename-phases]', JSON.stringify({ run: completedRuns + 1, elapsed: renameMs,
+      operations: key.map(([kind, name, start, end]) => [kind, name, delta(start), delta(end)]),
+      successDom: delta(windowPhases.successDom), frame: delta(windowPhases.frame) }));
+  }
   const gesture = await dragRow(browser, folder, MOVE_TARGET);
   expect(gesture, `Перетаскивание ${folder} → ${MOVE_TARGET}`).toEqual({ started: true, allowed: true, handled: true });
   const sourceDir = path.join(vault.root, folder);
@@ -186,6 +234,7 @@ async function measureChanges(browser: WebdriverIO.Browser, vault: PerfVault) {
 describe(`С2-8.3: окно на ${count} заметок`, () => {
   for (let run = 1; run <= REPEATS; run++) {
     it(`холодное открытие, открытие с индексом, панели и изменения — повтор ${run}`, async () => {
+      if (profileRename) console.log('[rename-processes] до холодного окна', run, processCounts());
       const vault = prepareVault(count);
       try {
         const index = path.join(vault.root, '.rhizomind', 'index.json');
@@ -198,7 +247,9 @@ describe(`С2-8.3: окно на ${count} заметок`, () => {
           await indexReady(cold.browser);
           await cold.browser.waitUntil(() => existsSync(index), { timeout: 120_000, timeoutMsg: 'не записан index.json' });
         } finally {
-          await cold.stop();
+          try {
+            if (profileRename) console.log('[rename-processes] до закрытия холодного окна', run, processCounts());
+          } finally { await cold.stop(); }
         }
         const warm = await startApp({ pickFolder: vault.root });
         try {
@@ -207,10 +258,13 @@ describe(`С2-8.3: окно на ${count} заметок`, () => {
           record('index.warm', await indexReady(warm.browser));
           await measureChanges(warm.browser, vault);
         } finally {
-          await warm.stop();
+          try {
+            if (profileRename) console.log('[rename-processes] до закрытия тёплого окна', run, processCounts());
+          } finally { await warm.stop(); }
         }
       } finally {
         removeVault(vault);
+        if (profileRename) console.log('[rename-processes] после удаления хранилища', run, processCounts());
       }
       completedRuns++;
     });
