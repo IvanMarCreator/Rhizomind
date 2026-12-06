@@ -339,8 +339,7 @@ pub fn final_path(file: &File) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
 }
 
-/// Итоговый путь открытого файла по дескриптору; на этой ОС — проверка по
-/// пути (`canonicalize`), см. `docs/SECURITY.md`.
+/// На остальных ОС применяется canonicalize (см. SECURITY.md).
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn final_path(_file: &File) -> Option<PathBuf> {
     None
