@@ -30,9 +30,7 @@ import {
   renameSync,
   rmSync,
   statSync,
-  watch,
   writeFileSync,
-  type FSWatcher,
 } from 'node:fs';
 import { connect } from 'node:net';
 import path from 'node:path';
@@ -40,6 +38,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { descendants, livingInstances, processes, sameInstance, type ProcessInfo } from '../../tools/traces/processes.ts';
 import { checkRegistryChanges, diffRegistry, findMarkers, parseRegExport, summarize, type RegExport } from '../../tools/traces/registry.ts';
 import { applicationPath } from './driver.ts';
+import { watchVaultEvents } from '../../tools/traces/vault-events.ts';
 
 const isWindows = process.platform === 'win32';
 const env = (name: string): string => {
@@ -426,9 +425,8 @@ describe.skipIf(!isWindows)('следы и флаги выпускной сбо�
   // Метки данных: не должны встретиться вне хранилища нигде (файлы, реестр).
   const dataMarkers = [noteName, typedText, hubName, hubNewName, tag, heading, extName, extNewName];
   const serviceDir = path.join(vaultDir, '.rhizomind');
-  // События файлов в хранилище (fs.watch): где появлялись index.db и link-update.json.
-  const vaultEvents = new Set<string>();
-  let vaultWatcher: FSWatcher | undefined;
+  // Независимое наблюдение за именами во всём хранилище с момента перед запуском приложения.
+  let vaultWatcher: Awaited<ReturnType<typeof watchVaultEvents>> | undefined;
   let renaming = '';
   // Подмена vaults.json — только при явной переменной (в CI выставлена):
   // на машине владельца тест не трогает его список хранилищ без спроса.
@@ -495,6 +493,7 @@ describe.skipIf(!isWindows)('следы и флаги выпускной сбо�
       console.log('сценарий с тестовым хранилищем пропущен: нет RHIZOMIND_TRACES_VAULT_SCENARIO=1 (vaults.json не подменяется)');
     }
 
+    if (vaultScenario) vaultWatcher = await watchVaultEvents(vaultDir);
     processes(); // прогрев PowerShell до первого снимка
     const harness = calibrateHarnessNoise(roots);
     console.log(`калибровка: вызовы PowerShell теста без приложения меняют ${harness.length} путей: ${harness.join(', ')}`);
@@ -514,11 +513,6 @@ describe.skipIf(!isWindows)('следы и флаги выпускной сбо�
     });
     exitCode = new Promise((resolve) => app.once('exit', (code) => resolve(code)));
     const pid = app.pid ?? 0;
-    if (vaultScenario) {
-      vaultWatcher = watch(vaultDir, { recursive: true }, (_event, name) => {
-        if (name) vaultEvents.add(String(name));
-      });
-    }
 
     dataDir = await waitFor('временная папка движка', 30_000, () =>
       readdirSync(temp)
@@ -572,7 +566,7 @@ describe.skipIf(!isWindows)('следы и флаги выпускной сбо�
   }, 300_000);
 
   afterAll(() => {
-    vaultWatcher?.close();
+    vaultWatcher?.stop();
     if (app && app.exitCode === null) app.kill();
     rmSync(leftover, { recursive: true, force: true });
     rmSync(evilUserData, { recursive: true, force: true });
@@ -699,17 +693,19 @@ describe.skipIf(!isWindows)('следы и флаги выпускной сбо�
     }
   }, 90_000);
 
-  it.skipIf(!vaultScenario)('служебные файлы 0.2 — только в .rhizomind/; после выхода tmp/ пуста, журнала нет', () => {
-    vaultWatcher?.close();
+  it.skipIf(!vaultScenario)('служебные файлы 0.2 — только в .rhizomind/; после выхода tmp/ пуста, журнала нет', async () => {
+    if (!vaultWatcher) throw new Error('Наблюдатель хранилища не запущен');
+    const observed = await vaultWatcher.finish();
     const sep = path.sep;
     const serviceOnly = ['index.db', 'link-update.json'];
     // Пути из событий и с диска: index.db и link-update.json — только `.rhizomind/<имя>`.
-    const seen = [...vaultEvents].filter((p) => serviceOnly.includes(path.basename(p)));
-    const onDisk = filesIn(vaultDir).filter((p) => serviceOnly.includes(path.basename(p)));
-    console.log(`события хранилища: ${vaultEvents.size} путей; index.db/link-update.json: ${[...new Set([...seen, ...onDisk])].join(', ')}`);
+    const isServiceFile = (p: string) => serviceOnly.includes(path.basename(p).toLowerCase());
+    const seen = observed.seen.filter(isServiceFile);
+    const onDisk = filesIn(vaultDir).filter(isServiceFile);
+    console.log(`события хранилища: ${observed.seen.length} путей; index.db/link-update.json: ${[...new Set([...seen, ...onDisk])].join(', ')}`);
     expect([...seen, ...onDisk].filter((p) => !serviceOnly.some((n) => p === `.rhizomind${sep}${n}`))).toEqual([]);
-    // Журнал был во время плана и удалён по завершении (С2-4).
-    expect(seen).toContain(`.rhizomind${sep}link-update.json`);
+    // Каждый файл действительно создан или перемещён на ожидаемый путь (С2-4).
+    for (const name of serviceOnly) expect(observed.appeared).toContain(`.rhizomind${sep}${name}`);
     expect(existsSync(path.join(serviceDir, 'link-update.json'))).toBe(false);
     expect(existsSync(path.join(serviceDir, 'index.db'))).toBe(true);
     expect(filesIn(path.join(serviceDir, 'tmp'))).toEqual([]);
