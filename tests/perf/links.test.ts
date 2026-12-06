@@ -7,6 +7,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { startApp } from '../e2e/driver.ts';
 import { openFromTree, showView } from '../e2e/kt1.ts';
 import { dragRow } from '../e2e/drag-row.ts';
+import { readyQuestion, renameShownInTree, type DisplayChange } from './relink-ui.ts';
 import { enterFromManager, indexReady, openFromManager, type TreeOpen } from './open-window.ts';
 import { ms, windowRun, type Measured } from './stats.ts';
 import { LONG_TITLE, MOVE_TARGET, prepareVault, removeVault, type PerfVault } from './vault.ts';
@@ -84,39 +85,19 @@ async function saved(browser: WebdriverIO.Browser, file: string, addition: strin
   return Math.max(0, seen - savedAt);
 }
 
-async function answer(browser: WebdriverIO.Browser, requireProgress: boolean) {
-  const update = browser.$('[data-testid="rename-dialog"]').$('button=Обновить ссылки');
-  await update.waitForDisplayed({ timeout: 180_000 });
-  // Замер внутри окна видит короткоживущее уведомление о ходе между опросами
-  // WebDriver. Старые уведомления исключены по DOM-элементу.
-  return browser.execute(async (progressRequired) => {
-    const buttons = document.querySelectorAll<HTMLButtonElement>('[data-testid="rename-dialog"] button');
-    const update = [...buttons].find((b) => b.textContent?.trim() === 'Обновить ссылки');
-    if (!update) throw new Error('Нет кнопки обновления');
-    const question = document.querySelector('[data-testid="rename-dialog"] h2')?.textContent ?? '';
-    const expected = Number(/ссыла(?:ется|ются) (\d+) замет/u.exec(question)?.[1]);
-    if (!Number.isInteger(expected) || (progressRequired ? expected < 2 : expected !== 100)) throw new Error(question);
-    const prior = new Set(document.querySelectorAll('.notice'));
-    const started = performance.now();
-    let progress = false;
-    update.click();
-    while (performance.now() - started < 120_000) {
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      const notices = [...document.querySelectorAll<HTMLElement>('.notice[data-tone]')].filter((node) => !prior.has(node));
-      const warning = notices.find((node) => node.dataset.tone === 'warning');
-      if (warning) throw new Error(warning.textContent ?? 'Ошибка обновления');
-      for (const current of notices) {
-        if (current.dataset.tone === 'progress' && current.getBoundingClientRect().height > 0) progress = true;
-        if (current.dataset.tone === 'success' && current.textContent?.includes('Ссылки обновлены в')) {
-          if (progressRequired && !progress) throw new Error('При переносе не показан ход обновления ссылок');
-          const written = Number(/Ссылки обновлены в (\d+) замет/u.exec(current.textContent)?.[1]);
-          if (written !== expected) throw new Error(`${question}; ${current.textContent}`);
-          return performance.now() - started;
-        }
-      }
-    }
-    throw new Error('Нет уведомления об обновлении ссылок');
-  }, requireProgress);
+const QUESTION_TIMEOUT = 180_000;
+
+async function answer(browser: WebdriverIO.Browser, requireProgress: boolean, change: DisplayChange, deadline: number) {
+  const timeoutMsg = `Нет доступного вопроса об обновлении ссылок: ${change.from} → ${change.to}`;
+  do {
+    await browser.waitUntil(() => browser.execute(readyQuestion, change, null), {
+      timeout: Math.max(1, deadline - Date.now()), timeoutMsg,
+    });
+    const elapsed = await browser.execute(readyQuestion, change, requireProgress);
+    if (typeof elapsed === 'number') return elapsed;
+    // Диалог успел скрыться/смениться между командами драйвера; срок ожидания общий.
+  } while (Date.now() < deadline);
+  throw new Error(timeoutMsg);
 }
 
 async function measureChanges(browser: WebdriverIO.Browser, vault: PerfVault) {
@@ -152,15 +133,32 @@ async function measureChanges(browser: WebdriverIO.Browser, vault: PerfVault) {
   for (const letter of newName) await browser.keys(letter);
   expect(await nameField.getValue()).toBe(newName);
   await browser.keys('Enter');
-  const renameMs = await answer(browser, false);
+  const renamed = { from: hub, to: newName };
+  const renameMs = await answer(browser, false, renamed, Date.now() + QUESTION_TIMEOUT);
   expect(existsSync(path.join(vault.root, `${newName}.md`))).toBe(true);
   expect(existsSync(path.join(vault.root, `${hub}.md`))).toBe(false);
   record('rename', renameMs);
 
-  await dragRow(browser, folder, MOVE_TARGET);
-  const moveMs = await answer(browser, true);
-  expect(existsSync(path.join(vault.root, MOVE_TARGET, folder))).toBe(true);
-  expect(existsSync(path.join(vault.root, folder))).toBe(false);
+  const deadline = Date.now() + QUESTION_TIMEOUT;
+  await browser.waitUntil(() => browser.execute(renameShownInTree, renamed), {
+    timeout: QUESTION_TIMEOUT, timeoutMsg: `Дерево не завершило переименование ${hub} → ${newName} перед переносом`,
+  });
+  const gesture = await dragRow(browser, folder, MOVE_TARGET);
+  expect(gesture, `Перетаскивание ${folder} → ${MOVE_TARGET}`).toEqual({ started: true, allowed: true, handled: true });
+  const sourceDir = path.join(vault.root, folder);
+  const movedDir = path.join(vault.root, MOVE_TARGET, folder);
+  const moveMs = await answer(browser, true, { from: folder, to: `${MOVE_TARGET}/${folder}` }, deadline).catch(async (cause: unknown) => {
+    const visible = await browser.execute(() => ({
+      question: document.querySelector('[data-testid="rename-dialog"] h2')?.textContent ?? null,
+      from: document.querySelector('[data-testid="rename-dialog"] .from')?.textContent ?? null,
+      to: document.querySelector('[data-testid="rename-dialog"] .to')?.textContent ?? null,
+      warning: document.querySelector('.notice[data-tone="warning"]')?.textContent ?? null,
+    }));
+    throw new Error(`После принятого перетаскивания: исходная папка ${existsSync(sourceDir)}, ` +
+      `папка назначения ${existsSync(movedDir)}, окно ${JSON.stringify(visible)}; ${String(cause)}`, { cause });
+  });
+  expect(existsSync(movedDir)).toBe(true);
+  expect(existsSync(sourceDir)).toBe(false);
   for (const sample of vault.movedLinks) {
     const text = readFileSync(path.join(vault.root, sample.source), 'utf8');
     expect(text, sample.source).not.toContain(sample.oldLink);
