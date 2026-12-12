@@ -1470,6 +1470,12 @@ impl DuplicateShared {
         (state.keying, state.answer_waits)
     }
 
+    /// Момент применения последней пачки, от которого идёт отсчёт затишья.
+    #[cfg(test)]
+    pub fn last_settled(&self) -> Option<Instant> {
+        self.lock().last
+    }
+
     /// Ждёт затишья пачки. `false` — поток закрыт.
     fn wait_due(&self, closed: &AtomicBool) -> bool {
         let mut state = self.lock();

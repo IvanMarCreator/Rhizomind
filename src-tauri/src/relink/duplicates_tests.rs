@@ -30,6 +30,7 @@ type FlushWrite = Box<dyn Fn(&OpenVault) + Send + Sync>;
 #[derive(Default)]
 struct TestWindow {
     events: Mutex<Vec<(String, Value)>>,
+    first_flush: OnceLock<Instant>,
     open: OnceLock<Weak<OpenVault>>,
     flush: AtomicU8,
     /// Что окно записывает по запросу записи ввода (до ответа).
@@ -38,9 +39,11 @@ struct TestWindow {
 
 impl Emit for TestWindow {
     fn emit(&self, name: &str, payload: Value) {
+        let emitted = Instant::now();
         if name == event::LINKS_FLUSH_REQUESTED
             && let Some(open) = self.open.get().and_then(Weak::upgrade)
         {
+            let _ = self.first_flush.set(emitted);
             let token = RelinkToken(payload["token"].as_str().expect("знак").to_owned());
             if let Some(write) = self.on_flush.get() {
                 write(&open);
@@ -615,21 +618,29 @@ fn quiet_2s_one_plan() {
         RenameLinks::Ask,
         true,
     );
+    assert_eq!(QUIET, Duration::from_secs(2));
     f.open.relink.set_duplicate_quiet(QUIET);
-    f.create_outside(&["Б/Встреча.md"]);
+    // Удерживаем очередь только на время подачи трёх пачек: задержка
+    // планировщика между ними не должна разбить вход на два плана.
+    let queue = f.open.relink.lock_queue();
+    let add = |path| {
+        let start = Instant::now();
+        f.create_outside(&[path]);
+        let last = f.open.relink.duplicates().last_settled().expect("пачка");
+        assert!(last >= start, "пачка {path} не обновила начало затишья");
+        last
+    };
+    add("Б/Встреча.md");
     std::thread::sleep(Duration::from_millis(700));
-    f.create_outside(&["Б/План.md"]);
+    add("Б/План.md");
     std::thread::sleep(Duration::from_millis(700));
-    f.create_outside(&["Б/Итоги.md"]);
-    let last = Instant::now();
-    std::thread::sleep(Duration::from_millis(1_500));
-    assert_eq!(
-        f.window.links_events(),
-        Vec::<(String, Value)>::new(),
-        "ещё не затихло"
-    );
+    let last = add("Б/Итоги.md");
+    drop(queue);
+    // Проверяем момент самого запроса, даже если тест проснулся позже него.
     let updated = f.window.wait(event::LINKS_UPDATED);
-    assert!(last.elapsed() >= QUIET);
+    let flush = *f.window.first_flush.get().expect("запись ввода");
+    let elapsed = flush.saturating_duration_since(last);
+    assert!(elapsed >= QUIET, "ещё не затихло, прошло {elapsed:?}");
     assert_eq!(updated["updated"], json!(3));
     std::thread::sleep(AFTER_QUIET);
     assert_eq!(
@@ -637,6 +648,7 @@ fn quiet_2s_one_plan() {
         vec![event::LINKS_FLUSH_REQUESTED, event::LINKS_UPDATED]
     );
     assert_eq!(f.read("1.md"), "[[А/Встреча]]");
+    assert_eq!(f.read("2.md"), "[[А/План]]");
     assert_eq!(f.read("3.md"), "[[А/Итоги]]");
 }
 
