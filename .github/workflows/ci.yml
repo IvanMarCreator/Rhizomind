@@ -1,7 +1,7 @@
-name: Фазы переименования в Windows
+name: Окно и ядро при переименовании в Windows
 on:
   push:
-    branches: [codex/qa-relink-window, codex/dec06-relink-window]
+    branches: [codex/qa-relink-joined]
 permissions:
   contents: read
 jobs:
@@ -43,7 +43,7 @@ jobs:
   measure:
     needs: build
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 105
     env:
       RHIZOMIND_PERF_NOTES: "10000"
       RHIZOMIND_RELINK_PROFILE: "1"
@@ -67,6 +67,7 @@ jobs:
           "TAURI_DRIVER=$bin/tauri-driver.exe" >> $env:GITHUB_ENV
           "RHIZOMIND_PERF_GEN_VAULT=$bin/gen-vault.exe" >> $env:GITHUB_ENV
       - name: Драйвер под системную версию WebView2
+        id: driver
         shell: pwsh
         run: |
           $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
@@ -82,12 +83,35 @@ jobs:
           } catch { $driver = Join-Path $env:EDGEWEBDRIVER 'msedgedriver.exe' }
           & $driver --version
           "MSEDGEDRIVER=$driver" >> $env:GITHUB_ENV
-      - name: Штатный прогон Windows 10k
+      - name: Блок 1 — штатный Windows 10k
+        id: block1
+        timeout-minutes: 30
+        env:
+          RHIZOMIND_RELINK_BLOCK: "1"
         run: npm run test:perf
+      - name: Блок 2 — штатный Windows 10k
+        id: block2
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          RHIZOMIND_RELINK_BLOCK: "2"
+        run: npm run test:perf
+      - name: Блок 3 — штатный Windows 10k
+        id: block3
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          RHIZOMIND_RELINK_BLOCK: "3"
+        run: npm run test:perf
+      - name: Сопоставить девять наблюдений с отдельными итогами трёх блоков
+        if: ${{ !cancelled() && steps.driver.outcome == 'success' }}
+        env:
+          BLOCK_OUTCOMES: "${{ steps.block1.outcome }},${{ steps.block2.outcome }},${{ steps.block3.outcome }}"
+        run: node tools/build-e2e/relink-blocks.ts
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: relink-window-phases
+          name: relink-window-and-core-phases
           path: test-results/
           retention-days: 14
           if-no-files-found: error

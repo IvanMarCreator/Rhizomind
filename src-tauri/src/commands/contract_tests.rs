@@ -441,6 +441,8 @@ fn entry_rename() {
             token: None,
         },
         &EntryMovedResponse {
+            #[cfg(feature = "webdriver")]
+            relink_profile: None,
             path: path(&["Проекты", "Встреча 2.md"]),
             relink: None,
         },
@@ -463,6 +465,8 @@ fn entry_move() {
             token: None,
         },
         &EntryMovedResponse {
+            #[cfg(feature = "webdriver")]
+            relink_profile: None,
             path: path(&["Архив", "Встреча 2.md"]),
             relink: None,
         },
@@ -484,6 +488,8 @@ fn entry_rename_update() {
             token: Some(token('a')),
         },
         &EntryMovedResponse {
+            #[cfg(feature = "webdriver")]
+            relink_profile: None,
             path: path(&["Проекты", "Планёрка.md"]),
             relink: Some(RelinkOutcome {
                 updated: 4,
@@ -519,6 +525,8 @@ fn entry_move_update() {
             token: Some(token('c')),
         },
         &EntryMovedResponse {
+            #[cfg(feature = "webdriver")]
+            relink_profile: None,
             path: path(&["Бета", "Встреча.md"]),
             relink: Some(RelinkOutcome {
                 updated: 2,
@@ -548,6 +556,8 @@ fn entry_rename_without_links_is_request_of_0_1() {
     assert_eq!(request.links, LinksMode::Keep);
     assert_eq!(serde_json::to_value(&request).expect("запрос"), old_move);
     let response = EntryMovedResponse {
+        #[cfg(feature = "webdriver")]
+        relink_profile: None,
         path: path(&["a.md"]),
         relink: None,
     };

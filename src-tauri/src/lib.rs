@@ -17,6 +17,18 @@ compile_error!(
      Собирайте через `npm run build` или `npm run package:*`."
 );
 
+#[cfg(feature = "webdriver")]
+mod relink_probe;
+
+// Без WebDriver выражение выполняется напрямую, без таймеров и состояния.
+macro_rules! relink_phase {
+    ($label:literal, $body:expr $(,)?) => {{
+        #[cfg(feature = "webdriver")]
+        let _phase = crate::relink_probe::Scope::new($label);
+        $body
+    }};
+}
+
 pub mod security;
 pub mod webview_traces;
 

@@ -29,7 +29,7 @@ import { mkdirSync, appendFileSync, mkdtempSync, readFileSync, rmSync, writeFile
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { applicationPath, startApp, type Session } from '../e2e/driver.ts';
+import { applicationPath, RESULTS_DIR, startApp, type Session } from '../e2e/driver.ts';
 import { openFromTree, showView } from '../e2e/kt1.ts';
 import { saveScreenshot } from '../e2e/screenshot.ts';
 import { openFromManager, type TreeOpen } from './open-window.ts';
@@ -39,7 +39,7 @@ import { median, ms, nth, renderTable, summarize, type Measured } from './stats.
 import { LONG_LINES, LONG_MARKER, LONG_TITLE, NOTES, SEED, prepareVault, removeVault, type PerfVault } from './vault.ts';
 
 const ROOT = path.join(import.meta.dirname, '..', '..');
-const REPORT_DIR = path.join(ROOT, 'test-results', 'perf');
+const REPORT_DIR = path.join(RESULTS_DIR, 'perf');
 const SWITCHER = 'input[role="combobox"][aria-label="Быстрый переход"]';
 const OPTION_SELECTED = '[role="option"][aria-selected="true"] .name';
 

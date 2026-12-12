@@ -145,6 +145,10 @@ pub struct EntryMovedResponse {
     /// только по `links:updated` (правило контракта, `RelinkOutcome`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relink: Option<RelinkOutcome>,
+    /// Числовые фазы только специально запущенного оконного испытания.
+    #[cfg(feature = "webdriver")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relink_profile: Option<serde_json::Value>,
 }
 
 /// `links` и `token` согласованы: `update` — со знаком правильного вида,
@@ -341,6 +345,8 @@ pub async fn entry_rename<R: Runtime>(
         let ticket = open.relink.take_preview(window.label(), &token, &rename)?;
         let emit = WindowEmitter::new(window.app_handle().clone(), window.label());
         return blocking(move || {
+            #[cfg(feature = "webdriver")]
+            let _profile = crate::relink_probe::begin(open.vault.root());
             rename_with_links(&open, &emit, &rename, ticket, || {
                 open.vault.rename(&request.path, &request.new_name)
             })
@@ -355,7 +361,12 @@ pub async fn entry_rename<R: Runtime>(
             from: request.path,
             to: path.clone(),
         }]);
-        Ok(EntryMovedResponse { path, relink: None })
+        Ok(EntryMovedResponse {
+            path,
+            relink: None,
+            #[cfg(feature = "webdriver")]
+            relink_profile: None,
+        })
     })
     .await
 }
@@ -393,7 +404,12 @@ pub async fn entry_move<R: Runtime>(
             from: request.path,
             to: path.clone(),
         }]);
-        Ok(EntryMovedResponse { path, relink: None })
+        Ok(EntryMovedResponse {
+            path,
+            relink: None,
+            #[cfg(feature = "webdriver")]
+            relink_profile: None,
+        })
     })
     .await
 }

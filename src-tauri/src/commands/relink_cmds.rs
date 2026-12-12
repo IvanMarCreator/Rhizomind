@@ -742,17 +742,19 @@ fn publish(
         .iter()
         .map(|(path, _)| TreeChange::Modified { path: path.clone() })
         .collect();
-    open.apply_own(&changes);
-    for (path, version) in &report.updated {
-        send(
-            emit,
-            event::NOTE_CHANGED,
-            &NoteChangedPayload {
-                path: path.clone(),
-                version: version.clone(),
-            },
-        );
-    }
+    relink_phase!("publish.apply_own", open.apply_own(&changes));
+    relink_phase!("publish.events", {
+        for (path, version) in &report.updated {
+            send(
+                emit,
+                event::NOTE_CHANGED,
+                &NoteChangedPayload {
+                    path: path.clone(),
+                    version: version.clone(),
+                },
+            );
+        }
+    });
     let retry_token = if report.retry.notes.is_empty() {
         None
     } else {
@@ -760,10 +762,10 @@ fn publish(
     };
     let mut outcome = report.outcome(retry_token);
     outcome.failed.extend(extra);
-    send(
-        emit,
-        event::LINKS_UPDATED,
-        &LinksUpdatedPayload::new(reason, outcome.clone(), renames),
+    let updated = LinksUpdatedPayload::new(reason, outcome.clone(), renames);
+    relink_phase!(
+        "publish.updated_emit",
+        send(emit, event::LINKS_UPDATED, &updated)
     );
     outcome
 }
@@ -782,7 +784,7 @@ fn execute(
     if plan.is_empty() {
         return RelinkOutcome::default();
     }
-    let report = run_plan(open, emit, plan, renames, token);
+    let report = relink_phase!("command.run", run_plan(open, emit, plan, renames, token));
     let retry = |plan: &RelinkPlan| {
         open.relink
             .issue(Grant::Retry {
@@ -791,7 +793,10 @@ fn execute(
             })
             .ok()
     };
-    publish(open, emit, &report, renames, reason, &retry, Vec::new())
+    relink_phase!(
+        "command.publish",
+        publish(open, emit, &report, renames, reason, &retry, Vec::new())
+    )
 }
 
 /// Переписывание по плану с ходом `links:progress`.
@@ -836,18 +841,21 @@ pub fn rename_with_links(
     ticket: PreviewTicket,
     act: impl FnOnce() -> CoreResult<VaultPath>,
 ) -> CoreResult<EntryMovedResponse> {
-    let _serial = open.relink.serial();
-    if !open.relink.flush(emit) {
+    let _serial = relink_phase!("command.serial", open.relink.serial());
+    if !relink_phase!("command.flush", open.relink.flush(emit)) {
         open.relink.restore_preview(ticket, rename);
         return Err(flush_failed());
     }
     // План — после записи ввода: записанный ввод мог добавить ссылки.
-    let plan = plan_for(open, rename);
-    let path = act()?;
-    open.apply_own(&[TreeChange::Renamed {
-        from: rename.from.clone(),
-        to: path.clone(),
-    }]);
+    let plan = relink_phase!("command.plan", plan_for(open, rename));
+    let path = relink_phase!("command.rename", act())?;
+    relink_phase!(
+        "command.apply_rename",
+        open.apply_own(&[TreeChange::Renamed {
+            from: rename.from.clone(),
+            to: path.clone(),
+        }])
+    );
     let renames = [PathRename {
         from: rename.from.clone(),
         to: path.clone(),
@@ -863,6 +871,8 @@ pub fn rename_with_links(
     Ok(EntryMovedResponse {
         path,
         relink: Some(relink),
+        #[cfg(feature = "webdriver")]
+        relink_profile: crate::relink_probe::report(plan.notes.len()),
     })
 }
 

@@ -2965,3 +2965,142 @@ fn rename_hub_100() {
     println!("rename_hub_100: от ответа до links:updated — {elapsed:?} (цель ≤ 2 с, справочно)");
     assert!(read(&root, "Папка 3/Заметка 13.md").contains("[[Центр]], [[Центр#Узел|узел]]"));
 }
+
+#[cfg(feature = "webdriver")]
+#[test]
+fn window_relink_profile_matches_its_hub_command() {
+    const CHILD: &str = "RHIZOMIND_TEST_RELINK_PROFILE_CHILD";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(dir);
+        let app = app();
+        let w = window(&app, "profile-hub");
+        open_vault(
+            &app,
+            "profile-hub",
+            "hub",
+            &root,
+            trash_into(root.join("unused-trash"), false),
+        );
+        flush_ok(&w);
+        let plan = preview_rename(&w, &["test-hub.md"], "updated.md");
+        assert_eq!(plan.notes, 100);
+        let response = rename_update(&w, &["test-hub.md"], "updated.md", &plan.token).unwrap();
+        assert_eq!(response["relink"]["updated"], 100);
+        if std::env::var_os("RHIZOMIND_E2E_PICK_FOLDER")
+            .map(PathBuf::from)
+            .as_deref()
+            != Some(root.as_path())
+        {
+            assert!(response.get("relink_profile").is_none());
+            return;
+        }
+        let p = &response["relink_profile"];
+        assert_eq!(p["sample"], 7, "фазы команды не получены");
+        let start = p["updated_start_ms"].as_f64().unwrap();
+        let end = p["updated_end_ms"].as_f64().unwrap();
+        assert!(0.0 < start && start <= end && end <= p["total_ms"].as_f64().unwrap());
+        let phases = p["phases"].as_object().unwrap();
+        let expected = [
+            "command.serial",
+            "command.flush",
+            "command.plan",
+            "command.rename",
+            "command.apply_rename",
+            "command.run",
+            "command.publish",
+            "publish.apply_own",
+            "publish.events",
+            "publish.updated_emit",
+            "own.writer_lock",
+            "own.list",
+            "own.index",
+            "index.read_document",
+            "index.write_lock",
+            "index.upsert",
+            "file.read",
+            "file.rewrite",
+            "file.temp",
+            "temp.sync",
+            "file.journal",
+            "journal.mutex",
+            "journal.start_io",
+            "journal.done_io",
+            "file.recheck",
+            "file.replace",
+            "file.version_after",
+        ];
+        assert_eq!(phases.len(), expected.len());
+        for label in expected {
+            let row = phases[label].as_array().unwrap();
+            assert_eq!(row.len(), 3);
+            assert!(
+                row[0].as_u64().unwrap() > 0
+                    && row[1].as_f64().unwrap() >= row[2].as_f64().unwrap()
+            );
+        }
+        for label in [
+            "journal.done_io",
+            "file.read",
+            "temp.sync",
+            "journal.start_io",
+            "file.recheck",
+            "file.replace",
+        ] {
+            let count = phases[label][0].as_u64().unwrap();
+            if label == "temp.sync" {
+                assert!(count >= 100, "{label} {count}");
+            } else {
+                assert_eq!(count, 100, "{label}");
+            }
+        }
+        assert_eq!(phases["publish.updated_emit"][0], 1);
+        assert_eq!(phases["command.serial"][0], 1);
+        assert!(!p.to_string().contains("test-hub"));
+        println!("WINDOW_RELINK_PHASE {p}");
+        return;
+    }
+    for eligible in [true, false] {
+        let dir = tempfile::Builder::new()
+            .prefix("rhizomind-perf-")
+            .tempdir()
+            .unwrap();
+        let root = dunce::canonicalize(dir.path())
+            .unwrap()
+            .join("Нагрузка 10000");
+        put(&root, "test-hub.md", b"# Test\n");
+        for i in 0..100 {
+            put(&root, &format!("source-{i}.md"), b"[[test-hub]]");
+        }
+        let picked = if eligible {
+            root.clone()
+        } else {
+            root.join("not-selected")
+        };
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commands::core_tests::window_relink_profile_matches_its_hub_command",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("RHIZOMIND_E2E_PICK_FOLDER", picked)
+            .env("RHIZOMIND_E2E_RELINK_SAMPLE", "7")
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        if eligible {
+            let stdout = String::from_utf8(child.stdout).unwrap();
+            println!(
+                "{}",
+                stdout
+                    .lines()
+                    .find(|line| line.starts_with("WINDOW_RELINK_PHASE "))
+                    .expect("числовой отчёт")
+            );
+        }
+    }
+}

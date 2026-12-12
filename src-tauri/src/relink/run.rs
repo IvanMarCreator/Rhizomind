@@ -350,7 +350,13 @@ fn write_group(
         let handles: Vec<_> = peers
             .iter()
             .map(|&(_, i)| {
-                std::thread::Builder::new().spawn_scoped(scope, move || rebuild(i, peer_limit))
+                #[cfg(feature = "webdriver")]
+                let profile = crate::relink_probe::current();
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    #[cfg(feature = "webdriver")]
+                    let _profile = crate::relink_probe::attach(profile);
+                    rebuild(i, peer_limit)
+                })
             })
             .collect();
         let first = rebuild(group[0].1, limit);

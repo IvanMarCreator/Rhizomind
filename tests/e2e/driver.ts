@@ -18,7 +18,10 @@ const NATIVE_PORT = PORT + 1;
 // Xvfb): предел с запасом, но меньше hookTimeout (120 с).
 const SESSION_TIMEOUT_MS = 100_000;
 
-export const SCREENSHOT_DIR = path.join(ROOT, 'test-results', 'e2e');
+const block = process.env.RHIZOMIND_RELINK_BLOCK;
+if (block !== undefined && !/^[1-3]$/.test(block)) throw new Error('Некорректный номер диагностического блока');
+export const RESULTS_DIR = path.join(ROOT, 'test-results', ...(block ? [`block-${block}`] : []));
+export const SCREENSHOT_DIR = path.join(RESULTS_DIR, 'e2e');
 
 /** Папка сборки Cargo: CARGO_TARGET_DIR (общая папка сборки) или src-tauri/target (.cargo/config.toml). */
 function targetDir(): string {
@@ -133,6 +136,8 @@ export interface Session {
 }
 
 export interface StartOptions {
+  /** Только тёплый запуск диагностического окна: номер синтетического замера. */
+  relinkSample?: number;
   /**
    * Папка хранилища, которое тестовая сборка откроет при запуске — без
    * системного окна выбора папки (переменная RHIZOMIND_E2E_VAULT, только в
@@ -198,6 +203,8 @@ export async function startApp(options: StartOptions = {}): Promise<Session> {
   // %LOCALAPPDATA%\Rhizomind пользователя (RHIZOMIND_E2E_PROFILE_DIR).
   const profile = options.profile ?? createTestProfile();
   const env: NodeJS.ProcessEnv = { ...process.env, RHIZOMIND_E2E_PROFILE_DIR: profile };
+  if (options.relinkSample !== undefined) env.RHIZOMIND_E2E_RELINK_SAMPLE = String(options.relinkSample);
+  else delete env.RHIZOMIND_E2E_RELINK_SAMPLE;
   const vaults = typeof options.vault === 'string' ? [options.vault] : (options.vault ?? []);
   if (vaults.length > 0) env.RHIZOMIND_E2E_VAULT = vaults.join(path.delimiter);
   else delete env.RHIZOMIND_E2E_VAULT;

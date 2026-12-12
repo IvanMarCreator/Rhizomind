@@ -1,10 +1,10 @@
 // Оконные критерии С2-8.3. Три независимых хранилища дают три холодных и три
 // тёплых открытия, а также независимые переименования и переносы. Для каждого
 // повтора берём новый root: прежний индекс и результаты правок не переиспользуются.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { startApp } from '../e2e/driver.ts';
+import { RESULTS_DIR, startApp } from '../e2e/driver.ts';
 import { openFromTree, showView } from '../e2e/kt1.ts';
 import { dragRow } from '../e2e/drag-row.ts';
 import { readyQuestion, renameShownInTree, type DisplayChange } from './relink-ui.ts';
@@ -18,6 +18,8 @@ const count = Number(process.env.RHIZOMIND_PERF_NOTES ?? 10_000);
 if (count !== 10_000 && count !== 50_000) throw new Error('RHIZOMIND_PERF_NOTES: ожидается 10000 или 50000');
 const REPEATS = 3;
 const profileRename = process.platform === 'win32' && count === 10_000 && process.env.RHIZOMIND_RELINK_PROFILE === '1';
+const block = Number(process.env.RHIZOMIND_RELINK_BLOCK ?? 1);
+if (profileRename && ![1, 2, 3].includes(block)) throw new Error('Некорректный номер диагностического блока');
 
 const observedProcesses: ProcessInfo[] = [];
 function processCounts() {
@@ -139,7 +141,7 @@ async function answer(browser: WebdriverIO.Browser, requireProgress: boolean, ch
   throw new Error(timeoutMsg);
 }
 
-async function measureChanges(browser: WebdriverIO.Browser, vault: PerfVault) {
+async function measureChanges(browser: WebdriverIO.Browser, vault: PerfVault, run: number) {
   const { hub, folder } = vault.fixture;
   const hubRow = `[role="treeitem"][aria-label="${hub}"]`;
   const tagTab = '[role="tab"][aria-label="Теги"]';
@@ -191,18 +193,19 @@ async function measureChanges(browser: WebdriverIO.Browser, vault: PerfVault) {
       return { windowPhases, transport };
     });
     const { windowPhases, transport } = profile;
-    const directory = path.join(import.meta.dirname, '../../test-results/perf');
+    const directory = path.join(RESULTS_DIR, 'perf');
     mkdirSync(directory, { recursive: true });
-    writeFileSync(path.join(directory, `rename-phases-${completedRuns + 1}.json`), JSON.stringify(profile));
+    writeFileSync(path.join(directory, `rename-phases-${run}.json`), JSON.stringify({ block, run, canonicalMs: renameMs, ...profile }));
     if (!windowPhases.click || windowPhases.successDom === null || windowPhases.successDom < windowPhases.click ||
         windowPhases.successDom > windowPhases.frame || transport.dropped ||
         !transport.spans.some(([kind, name, , end]) => kind === 'command' && name === 'entry_rename' && end !== null) ||
-        !transport.spans.some(([kind, name]) => kind === 'event' && name === 'links:updated')) {
-      throw new Error(`Не все этапы попали в rename-phases-${completedRuns + 1}.json`);
+        !transport.spans.some(([kind, name]) => kind === 'event' && name === 'links:updated') ||
+        transport.rust?.length !== 1 || transport.rust[0]?.sample !== (block - 1) * REPEATS + run) {
+      throw new Error(`Не все этапы окна и ядра попали в rename-phases-${run}.json (блок ${block})`);
     }
     const delta = (t: number | null) => t === null ? null : Math.round(t - windowPhases.click);
     const key = transport.spans.filter(([, name]) => ['entry_rename', 'links:flush-requested', 'links_flush_done', 'links:updated'].includes(name));
-    console.log('[rename-phases]', JSON.stringify({ run: completedRuns + 1, elapsed: renameMs,
+    console.log('[rename-phases]', JSON.stringify({ block, run, elapsed: renameMs, rust: transport.rust[0],
       operations: key.map(([kind, name, start, end]) => [kind, name, delta(start), delta(end)]),
       successDom: delta(windowPhases.successDom), frame: delta(windowPhases.frame) }));
   }
@@ -251,12 +254,14 @@ describe(`С2-8.3: окно на ${count} заметок`, () => {
             if (profileRename) console.log('[rename-processes] до закрытия холодного окна', run, processCounts());
           } finally { await cold.stop(); }
         }
-        const warm = await startApp({ pickFolder: vault.root });
+        const warm = await startApp({ pickFolder: profileRename ? realpathSync.native(vault.root) : vault.root,
+          ...(profileRename ? { relinkSample: (block - 1) * REPEATS + run } : {}),
+        });
         try {
           await warm.browser.setTimeout({ script: 150_000 });
           await enterFromManager(warm.browser);
           record('index.warm', await indexReady(warm.browser));
-          await measureChanges(warm.browser, vault);
+          await measureChanges(warm.browser, vault, run);
         } finally {
           try {
             if (profileRename) console.log('[rename-processes] до закрытия тёплого окна', run, processCounts());
@@ -272,7 +277,7 @@ describe(`С2-8.3: окно на ${count} заметок`, () => {
 
   afterAll(() => {
     const { complete, progress, summaries, markdown } = windowRun(metrics, REPEATS, completedRuns);
-    const directory = path.join(import.meta.dirname, '../../test-results/perf');
+    const directory = path.join(RESULTS_DIR, 'perf');
     const file = path.join(directory, `links-${process.platform}-${count}`);
     mkdirSync(directory, { recursive: true });
     const purpose = enforce ? 'Приёмочные пределы Windows.' : 'Справочное сравнение с пределами С2-8.3.';

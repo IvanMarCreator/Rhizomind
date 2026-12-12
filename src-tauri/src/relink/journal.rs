@@ -177,11 +177,16 @@ impl Writer {
         line.push(b'\n');
         // Одна целая строка и её sync под одним замком для обеих заметок.
         // После частичной записи дописывать нельзя до восстановления хвоста.
-        let mut file = self.file.lock().unwrap_or_else(|err| err.into_inner());
+        let mut file =
+            relink_phase!("journal.mutex", self.file.lock()).unwrap_or_else(|err| err.into_inner());
         let stream = file
             .as_mut()
             .ok_or_else(|| CoreError::new(ErrorCode::IoFailed))?;
-        if let Err(error) = stream.append(&line, sync) {
+        if let Err(error) = if sync {
+            relink_phase!("journal.start_io", stream.append(&line, sync))
+        } else {
+            relink_phase!("journal.done_io", stream.append(&line, sync))
+        } {
             *file = None;
             return Err(error);
         }
