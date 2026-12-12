@@ -44,8 +44,8 @@ tauri = { version = "=2.12.5", features = ["isolation"] }
 # выдаются (ADR 0009).
 tauri-plugin-dialog = "=2.8.3"
 # Типы команд ядра и их JSON (контракт API v1).
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 # Разбор и нормализация адреса внешней ссылки (punycode, процентное
 # кодирование); уже был в дереве через tauri. Без функций serde/std-сети.
 url = "=2.5.9"
