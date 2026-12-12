@@ -17,9 +17,20 @@ try {
   }
   $watcher.EnableRaisingEvents = $true
   [IO.File]::WriteAllBytes([IO.Path]::Combine($root, $ready), [byte[]]@())
+  # Wait-Event can deliver the stop marker ahead of earlier notifications.
+  # Consume consecutive IDs from the ready event. A gap must fail by timeout.
+  $pending = @{}
+  $nextId = $null
   while ($true) {
-    $record = Wait-Event
-    Remove-Event -EventIdentifier $record.EventIdentifier
+    while ($null -eq $nextId -or -not $pending.ContainsKey($nextId)) {
+      $incoming = Wait-Event
+      Remove-Event -EventIdentifier $incoming.EventIdentifier
+      if ($null -eq $nextId) { $nextId = $incoming.EventIdentifier }
+      $pending.Add($incoming.EventIdentifier, $incoming)
+    }
+    $record = $pending[$nextId]
+    $pending.Remove($nextId)
+    $nextId++
     $change = $record.SourceEventArgs
     $kind = $record.SourceIdentifier
     if ($kind -eq 'Error') { throw $change.GetException() }
