@@ -17,8 +17,8 @@
 | `windows` (только Windows) | 0.62.2 | MIT OR Apache-2.0 | `SetErrorMode`/`WerSetFlags` (отчёты WER), ожидание процессов движка (`OpenProcess`, снимок процессов), окно конца сеанса Windows (задача 0.11: `CreateWindowExW`, `WM_QUERYENDSESSION`/`WM_ENDSESSION`; функция `Win32_System_Shutdown` — `ShutdownBlockReasonCreate`/`ShutdownBlockReasonDestroy`, в тестах `ShutdownBlockReasonQuery`). Та же версия уже приходит через wry и tao; функции перечислены в `Cargo.toml` | Нет: привязки к Win32 API, сетевых функций (`Win32_Networking_*`) не включено |
 | `wry` — своя копия `vendor/wry/` | 0.57.1 | MIT OR Apache-2.0 | WebView (приходит через Tauri) с одной правкой `IsCustomCrashReportingEnabled = true`, подключена через `[patch.crates-io]` в корневом `Cargo.toml` (ADR 0007, `vendor/wry/RHIZOMIND-PATCH.md`) | Нет (как у wry 0.57.1 из crates.io; отличие — одна строка) |
 | `tauri-plugin-dialog` | 2.8.3 | Apache-2.0 OR MIT | Системные диалоги, которые вызывает ядро из Rust: выбор папки хранилища, подтверждение внешней ссылки и безвозвратного удаления (ADR 0009). Права `dialog:*` интерфейсу не выдаются. Приносит `rfd` 0.16.1 (системные диалоги ОС) и `tauri-plugin-fs` 2.7.1 (только типы области; плагин fs не регистрируется) | Нет: `cargo tree` по десктопным целям — пусто. Версия задана спецификацией (С5.7); выпущена 14.10.2026 — моложе двух недель на момент добавления |
-| `serde` | 1.0.229 | MIT OR Apache-2.0 | Типы команд ядра в JSON и обратно (`derive`); уже был в дереве через `tauri` | Нет |
-| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | Раскладка окна — JSON-объект как есть; тест конфигурации безопасности. Уже был в дереве через `tauri`; раньше — только dev-зависимость | Нет |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 | Типы команд ядра в JSON и обратно (`derive`); уже был в дереве через `tauri` | Нет |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | Раскладка окна — JSON-объект как есть; тест конфигурации безопасности. Уже был в дереве через `tauri`; раньше — только dev-зависимость | Нет |
 | `rusqlite` | 0.41.0 | MIT | Единая производная база связей и полнотекстового поиска. Сборка с `bundled`, `serialize` и `cache` использует локальную SQLite 3.54.1 (`libsqlite3-sys` 0.39.1) | Сетевых крейтов нет. Соединение открывается в памяти, загрузка расширений отключена при компиляции, временные таблицы хранятся в памяти. [Проверка сборки](../src-tauri/src/index/database.rs) |
 | `frostem` | 2.20261016.4 | BSD-3-Clause | Выделение основы русских слов по алгоритму Snowball при индексации и поиске. Включён только русский алгоритм | Локальные операции со строками. Словари и модели из сети не загружаются. [Индексация](../src-tauri/src/index/search.rs) |
 | `png` (Windows) | 0.18.1 | MIT или Apache-2.0 | Кодирует переданную Windows битовую карту DIB скриншота в PNG внутри процесса. Та же версия уже входит в дерево сборочных зависимостей. [Место вызова](../src-tauri/src/clipboard/dib.rs) | Только обработка байтов в памяти. В дереве кодека — флаги, CRC и алгоритмы сжатия. [Состав версии](https://docs.rs/crate/png/0.18.1) |
@@ -60,8 +60,8 @@
 
 | Крейт | Версия | Лицензия | Зачем | Сетевой код |
 |---|---|---|---|---|
-| `serde` (функция `derive`) | 1.0.229 | MIT OR Apache-2.0 | Типы манифеста | Нет |
-| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | Манифест в JSON | Нет |
+| `serde` (функция `derive`) | 1.0.230 | MIT OR Apache-2.0 | Типы манифеста | Нет |
+| `serde_json` | 1.0.157 | MIT OR Apache-2.0 | Манифест в JSON | Нет |
 | `unicode-normalization` | 0.1.26 | MIT OR Apache-2.0 | Ключ имени (NFC) для дубликатов и ссылок; тот же крейт выбран для ядра (исследование крейтов) | Нет |
 
 Транзитивно (`cargo tree -p gen-vault -e normal`): `serde_core`, `serde_derive`, `proc-macro2`, `quote`, `syn`, `unicode-ident` (макросы сборки), `itoa`, `memchr`, `zmij`, `tinyvec` — версии, которые уже были в `Cargo.lock`.
