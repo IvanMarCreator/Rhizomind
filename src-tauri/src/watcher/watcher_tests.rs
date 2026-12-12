@@ -115,12 +115,18 @@ fn service_folder_and_hidden_files_are_ignored() {
 fn own_atomic_write_is_not_external_change() {
     let dir = tempfile::tempdir().expect("временная папка");
     write(dir.path(), "моя.md", "старый текст");
+    let vault = crate::vault::Vault::open(dir.path()).expect("хранилище");
+    let note = vp("моя.md");
+    let opened = vault.read_note(&note).expect("открытая заметка");
     let collector = Collector::default();
-    let watcher = VaultWatcher::start(dir.path(), collector.sink()).expect("слежение");
+    let _watcher =
+        VaultWatcher::start_with(dir.path(), vault.own_writes().clone(), collector.sink())
+            .expect("слежение");
 
     let text = "текст из редактора";
-    watcher.remember_own_write(&vp("моя.md"), &version(text));
-    write_atomically(dir.path(), "моя.md", text);
+    vault
+        .write_note(&note, text, &opened.version)
+        .expect("сохранение");
     // Метка: внешнее изменение после своей записи.
     write(dir.path(), "метка.md", "m");
 
@@ -131,13 +137,20 @@ fn own_atomic_write_is_not_external_change() {
         }
     )));
     std::thread::sleep(QUIET);
-    assert!(
-        !collector
-            .changes()
-            .iter()
-            .any(|c| matches!(c, TreeChange::Modified { path } if *path == vp("моя.md"))),
-        "своя запись ушла как внешняя: {:?}",
-        collector.payloads()
+    assert_eq!(
+        collector.changes(),
+        vec![TreeChange::Created {
+            path: vp("метка.md"),
+            entry_kind: EntryKind::Note,
+        }],
+        "сохранение открытой заметки не должно сообщать о её удалении, переносе или внешней правке"
+    );
+    assert_eq!(
+        vault
+            .read_note(&note)
+            .expect("заметка после сохранения")
+            .text,
+        text
     );
 
     // А вот внешняя запись того же файла — изменение.

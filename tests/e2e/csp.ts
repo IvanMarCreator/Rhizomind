@@ -13,22 +13,34 @@
  * роняет тот тест, а не проходит здесь как «известная».
  */
 const KNOWN = ' [известный: правила в статическом CSS]';
+type ObservedDocument = Document & { rzCsp?: string[] };
+
+/** WebDriver может подключиться ещё к начальному пустому документу окна. */
+function watchAppDocument(knownSuffix: string): boolean {
+  const page = document as ObservedDocument;
+  if (!page.getElementById('app')) return false;
+  if (page.rzCsp) return true;
+  const log: string[] = [];
+  page.addEventListener('securitypolicyviolation', (event) => {
+    const target = event.target;
+    const text = target instanceof HTMLStyleElement ? (target.textContent ?? '') : '';
+    const known = text.includes('\u037c') || text.trimStart().startsWith('#__tauri_isolation__');
+    const where = target instanceof Element ? target.tagName : String(target);
+    log.push(`${event.effectiveDirective} ${event.blockedURI} ${where} ${event.sourceFile}:${event.lineNumber} ${text.slice(0, 60)}${known ? knownSuffix : ''}`);
+  });
+  page.rzCsp = log;
+  return true;
+}
 
 export async function watchCsp(browser: WebdriverIO.Browser): Promise<void> {
-  await browser.execute((KNOWN) => {
-    const log: string[] = [];
-    (window as unknown as { rzCsp: string[] }).rzCsp = log;
-    document.addEventListener('securitypolicyviolation', (event) => {
-      const target = event.target;
-      const text = target instanceof HTMLStyleElement ? (target.textContent ?? '') : '';
-      const known = text.includes('\u037c') || text.trimStart().startsWith('#__tauri_isolation__');
-      const where = target instanceof Element ? target.tagName : String(target);
-      log.push(`${event.effectiveDirective} ${event.blockedURI} ${where} ${event.sourceFile}:${event.lineNumber} ${text.slice(0, 60)}${known ? KNOWN : ''}`);
-    });
-  }, KNOWN);
+  await browser.waitUntil(() => browser.execute(watchAppDocument, KNOWN), {
+    timeout: 30_000,
+    interval: 100,
+    timeoutMsg: 'не удалось установить слушатель CSP в документе приложения',
+  });
 }
 
 export async function unexpectedStyleViolations(browser: WebdriverIO.Browser): Promise<string[]> {
-  const log = await browser.execute(() => (window as unknown as { rzCsp?: string[] }).rzCsp ?? ['слушатель не установлен']);
+  const log = await browser.execute(() => (document as ObservedDocument).rzCsp ?? ['слушатель не установлен']);
   return log.filter((entry) => !entry.endsWith(KNOWN));
 }
