@@ -177,3 +177,25 @@ fn index_abandons_a_note_that_changed_on_every_read() {
         "а".repeat(writes + 1)
     );
 }
+
+#[test]
+fn index_rejects_a_note_that_moved_to_a_different_ordinary_folder_during_read() {
+    let t = TestVault::new();
+    let path = vp("Папка/Лист.md");
+    t.put("Папка/Лист.md", "старая версия");
+    let error = t
+        .vault
+        .read_index_with(&path, 1024, &mut || {
+            std::fs::create_dir(t.file("Архив")).unwrap();
+            std::fs::rename(t.file("Папка/Лист.md"), t.file("Архив/Лист.md")).unwrap();
+            t.put("Папка/Лист.md", "новая версия");
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::OutsideVault);
+    let (text, version, _) = t.vault.read_index_text(&path).unwrap();
+    assert_eq!(text, "новая версия");
+    assert_eq!(
+        version.hash,
+        blake3::hash(text.as_bytes()).to_hex().to_string()
+    );
+}

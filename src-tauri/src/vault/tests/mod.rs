@@ -2,7 +2,11 @@
 //! хранилище — во временной папке, рядом с ним — папка «снаружи» для
 //! проверок контура.
 
+#[cfg(any(windows, target_os = "linux"))]
+mod attachment;
 mod contour;
+#[cfg(any(windows, target_os = "linux"))]
+mod embed;
 mod hardening;
 mod ops;
 mod parent;

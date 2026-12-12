@@ -1,6 +1,6 @@
 [package]
 name = "rhizomind"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local-only knowledge base with linked Markdown notes. No sync, no cloud, no telemetry."
 authors = ["Rhizomind contributors"]
 license = "GPL-3.0-only"
@@ -32,6 +32,8 @@ webdriver = []
 tauri-build = { version = "=2.7.4", features = ["isolation"] }
 
 [dependencies]
+rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled", "serialize", "cache"] }
+frostem = { version = "=2.20261016.4", default-features = false, features = ["russian"] }
 # Функции по умолчанию: wry, compression, common-controls-v6, dynamic-acl, x11, dbus.
 # isolation — вызовы ядра через изолированный iframe с шифрованием (ADR 0009,
 # `app.security.pattern` в tauri.conf.json, код фильтра — src-isolation/).
@@ -42,8 +44,8 @@ tauri = { version = "=2.12.5", features = ["isolation"] }
 # выдаются (ADR 0009).
 tauri-plugin-dialog = "=2.8.3"
 # Типы команд ядра и их JSON (контракт API v1).
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 # Разбор и нормализация адреса внешней ссылки (punycode, процентное
 # кодирование); уже был в дереве через tauri. Без функций serde/std-сети.
 url = "=2.5.9"
@@ -78,6 +80,12 @@ getrandom = { version = "=0.4.3", default-features = false }
 # Папка списка хранилищ: data_local_dir (Windows %LOCALAPPDATA%, решение 46).
 # Уже был в дереве через tauri: новых крейтов нет.
 dirs = "=7.0.0"
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+# Декодирование локальных растров и кодирование чистого PNG для просмотра.
+png = "=0.18.1"
+jpeg-decoder = { version = "=0.3.2", default-features = false }
+base64 = "=0.23.1"
 
 [target.'cfg(windows)'.dependencies]
 # Те же версии, что уже приходят через wry: новых крейтов нет.

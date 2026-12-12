@@ -18,10 +18,12 @@ import type { MessageKey } from '../i18n/index.ts';
 export type HotkeyScope = 'window' | 'tree';
 
 export type CommandId =
+  | 'search.open'
   | 'palette.open'
   | 'quick_switcher.open'
   | 'note.new'
   | 'note.from-template'
+  | 'attachment.insert'
   | 'editor.toggle-mode'
   | 'history.back'
   | 'history.forward'
@@ -45,6 +47,7 @@ export const COMMANDS: readonly HotkeyCommand[] = [
   { id: 'quick_switcher.open', scope: 'window', label: 'hotkeys.command.quickSwitcher', defaults: ['Ctrl+KeyO'] },
   { id: 'note.new', scope: 'window', label: 'hotkeys.command.newNote', defaults: ['Ctrl+KeyN'] },
   { id: 'note.from-template', scope: 'window', label: 'templates.title', defaults: [] },
+  { id: 'attachment.insert', scope: 'window', label: 'attachments.insert', defaults: [] },
   {
     id: 'editor.toggle-mode',
     scope: 'window',
@@ -59,6 +62,7 @@ export const COMMANDS: readonly HotkeyCommand[] = [
   { id: 'panel.tags', scope: 'window', label: 'hotkeys.command.tags', defaults: [] },
   { id: 'tree.rename', scope: 'tree', label: 'hotkeys.command.rename', defaults: ['F2'] },
   { id: 'tree.delete', scope: 'tree', label: 'hotkeys.command.delete', defaults: ['Delete'] },
+  { id: 'search.open', scope: 'window', label: 'search.title', defaults: [] },
 ];
 
 /** Системные сочетания: показываются с замком, не переназначаются. */

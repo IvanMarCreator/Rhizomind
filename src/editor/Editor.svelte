@@ -8,6 +8,8 @@
 -->
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import { EditorView } from '@codemirror/view';
+  import { captureAttachment, type AttachmentAnchor } from './attachment.ts';
   import { core, onCoreEvent, type EditorMode, type FileVersion, type VaultPath } from '../api/index.ts';
   import { userMessage } from '../i18n/errors.ts';
   import { t } from '../i18n/index.ts';
@@ -29,6 +31,7 @@
     focusOnOpen = false,
     onOpenNote,
     onOpenTag,
+    onPreviewEmbed,
   }: {
     path: VaultPath | null;
     /** Живой предпросмотр или исходный текст (решение 72). */
@@ -51,6 +54,7 @@
     onOpenNote?: (path: VaultPath) => void;
     /** Щелчок по тегу в тексте: открыть вид «Теги» с раскрытым тегом (0.2-3.1). */
     onOpenTag?: (tag: string) => void;
+    onPreviewEmbed?: (source: import('../api/index.ts').EmbedSource, origin: HTMLElement) => void;
   } = $props();
 
   let pane = $state.raw<EditorPane>({ kind: 'empty' });
@@ -71,6 +75,7 @@
 
   /** Вики-ссылки открытой заметки (С3.4): только заметки хранилища, не `open_external`. */
   const wiki = new WindowWikiHost({
+    previewEmbed: (source, origin) => onPreviewEmbed?.(source, origin),
     from: () => (pane.kind === 'open' ? pane.session.path : null),
     openNote: (next) => onOpenNote?.(next),
     notify: (text) => notify(text),
@@ -110,6 +115,7 @@
    */
   export function changed(changedPath: VaultPath, version: FileVersion): void {
     sessions.changed(changedPath, version);
+    wiki.refresh();
   }
 
   /** Полная сверка с диском (`vault:changed` с `rescan`): открытые заметки сверяются с диском. */
@@ -140,6 +146,13 @@
   }
 
   /** Фокус в текст открытой заметки (закрыли правую панель командой); нет текста — ничего. */
+  export function attachmentAnchor(): AttachmentAnchor | null {
+    const content = article?.querySelector<HTMLElement>('.cm-content');
+    const view = content && EditorView.findFromDOM(content);
+    if (!view || pane.kind !== 'open' || pane.session.readOnly || saveStatus?.kind === 'deleted') return null;
+    return captureAttachment(view, pane.session.path);
+  }
+
   export function focus(): void {
     article?.querySelector<HTMLElement>('.cm-content')?.focus();
   }

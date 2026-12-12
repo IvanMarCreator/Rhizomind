@@ -8,6 +8,19 @@ export const API_VERSION = 1;
 
 /** Путь в хранилище по компонентам: `["Проекты", "Встреча.md"]`; корень — `[]`. */
 export type VaultPath = string[];
+export type EmbedSource = { kind: 'path'; path: VaultPath } | { kind: 'target'; from: VaultPath; target: string };
+export type EmbedReason = 'missing' | 'ambiguous' | 'invalid_target' | 'invalid_data' | 'too_large' | 'unsupported' | 'unavailable';
+export type EmbedOutcome =
+  | { kind: 'image'; name: string; width: number; height: number; png: string }
+  | { kind: 'note'; name: string; path: VaultPath; text: string }
+  | { kind: 'file'; name: string }
+  | { kind: 'unavailable'; reason: EmbedReason };
+
+export type AttachmentOutcome =
+  | { outcome: 'choose_name'; path: VaultPath }
+  | { outcome: 'created'; path: VaultPath | null; target: string | null }
+  | { outcome: 'external_path' | 'empty' | 'not_focused' | 'too_large' }
+  | { outcome: 'text'; text: string };
 
 /**
  * Версия файла: хэш blake3, размер, дата изменения. Для интерфейса —
@@ -304,6 +317,8 @@ export interface Settings {
   new_note_location: NewNoteLocation;
   /** Путь папки шаблонов внутри хранилища; пустой массив означает корень. */
   template_folder?: VaultPath | null;
+  /** Расширение файла без точки → папка в открытом хранилище. */
+  attachment_folders?: Record<string, VaultPath>;
   confirm_delete: boolean;
   max_edit_size_bytes: number;
   hotkeys: HotkeyOverrides;
@@ -441,6 +456,23 @@ export interface Tags {
   tags: TagSummary[];
 }
 
+export interface SearchQuery {
+  text: string;
+  folder?: VaultPath | null;
+  tag?: string | null;
+  mentions_of?: VaultPath | null;
+}
+
+export interface SearchHit {
+  path: VaultPath;
+  location: { line: number; column_utf16: number; snippet: string } | null;
+}
+
+export interface SearchResults {
+  items: SearchHit[];
+  truncated: boolean;
+}
+
 export interface TagNotesRequest {
   key: string;
 }
@@ -513,6 +545,8 @@ export interface CoreCommands {
   folder_pick: { request: null; response: FolderPickOutcome };
   tree_list: { request: null; response: TreeListResponse };
   note_create: { request: NameInDirRequest; response: EntryPathResponse };
+  embed_read: { request: { source: EmbedSource }; response: EmbedOutcome };
+  attachment_insert: { request: { note: VaultPath; source: { kind: 'file'; path: VaultPath } | { kind: 'clipboard' }; name: string }; response: AttachmentOutcome };
   note_create_from_template: { request: NameInDirRequest & { template: VaultPath }; response: { path: VaultPath | null } };
   folder_create: { request: NameInDirRequest; response: EntryPathResponse };
   entry_rename: { request: EntryRenameRequest; response: EntryMovedResponse };
@@ -541,6 +575,7 @@ export interface CoreCommands {
   index_status: { request: null; response: IndexStatus };
   backlinks_list: { request: BacklinksListRequest; response: IndexReply<Backlinks> };
   tags_list: { request: null; response: IndexReply<Tags> };
+  vault_search: { request: SearchQuery; response: IndexReply<SearchResults> };
   tag_notes: { request: TagNotesRequest; response: IndexReply<TagNotes> };
   // Обновление ссылок (0.2)
   /** Пока индекс строится — `index_building`: окно «Подождите, индекс строится…» (решение 114). */
@@ -673,6 +708,8 @@ export interface CoreEvents {
   'window:close-requested': WindowCloseRequestedPayload;
   'index:status': IndexStatus;
   'index:changed': IndexChangedPayload;
+  /** Обновились тексты или пути в индексе поиска. */
+  'search:changed': IndexChangedPayload;
   'links:flush-requested': LinksFlushRequestedPayload;
   'links:pending': LinksPendingPayload;
   'links:updated': LinksUpdatedPayload;

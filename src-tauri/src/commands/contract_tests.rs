@@ -181,6 +181,7 @@ fn settings_example() -> Settings {
         .collect(),
         rename_links: RenameLinks::Ask,
         template_folder: None,
+        attachment_folders: Default::default(),
     }
 }
 
@@ -387,6 +388,49 @@ fn note_create() {
             err(ErrorCode::InvalidPath),
             err(ErrorCode::OutsideVault),
         ],
+    );
+}
+
+#[test]
+fn embed_read() {
+    command_with(
+        "embed_read",
+        &EmbedRequest {
+            source: EmbedSource::Target {
+                from: path(&["План.md"]),
+                target: "Схема.svg".into(),
+            },
+        },
+        &EmbedOutcome::File {
+            name: "Схема.svg".into(),
+        },
+        &[err(ErrorCode::InvalidPath), err(ErrorCode::OutsideVault)],
+    );
+}
+
+#[test]
+fn attachment_insert() {
+    assert_eq!(
+        serde_json::to_value(AttachmentOutcome::ChooseName {
+            path: path(&["Фото#1.png"])
+        })
+        .unwrap(),
+        json!({"outcome":"choose_name","path":["Фото#1.png"]})
+    );
+    command_with(
+        "attachment_insert",
+        &AttachmentRequest {
+            note: path(&["План.md"]),
+            source: AttachmentSource::File {
+                path: path(&["Фото.png"]),
+            },
+            name: "Копия.png".into(),
+        },
+        &AttachmentOutcome::Created {
+            path: Some(path(&["Копия.png"])),
+            target: Some("Копия.png".into()),
+        },
+        &[err(ErrorCode::InvalidPath), err(ErrorCode::OutsideVault)],
     );
 }
 
@@ -864,6 +908,33 @@ fn command_tags_list() {
 }
 
 #[test]
+fn command_vault_search() {
+    use crate::index::query::{SearchHit, SearchPosition, SearchQuery, SearchResults};
+    command_with(
+        "vault_search",
+        &SearchQuery {
+            text: "проверка".into(),
+            ..Default::default()
+        },
+        &IndexReply::Ready(SearchResults {
+            items: vec![SearchHit {
+                path: path(&["План.md"]),
+                location: Some(SearchPosition {
+                    line: 2,
+                    column_utf16: 6,
+                    snippet: "После проверки".into(),
+                }),
+            }],
+            truncated: false,
+        }),
+        &[
+            CoreError::invalid_argument("query"),
+            err(ErrorCode::NoVaultOpen),
+        ],
+    );
+}
+
+#[test]
 fn command_tag_notes() {
     command_with(
         "tag_notes",
@@ -967,6 +1038,11 @@ fn event_index_status() {
 #[test]
 fn event_index_changed() {
     event(event::INDEX_CHANGED, &IndexChangedPayload {});
+}
+
+#[test]
+fn event_search_changed() {
+    event(event::SEARCH_CHANGED, &IndexChangedPayload {});
 }
 
 #[test]

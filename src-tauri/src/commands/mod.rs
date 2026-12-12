@@ -25,7 +25,9 @@
 //! `name_check`); затем модуль ядра, который ещё раз проверяет контур по
 //! диску и по дескриптору.
 
+mod attachment;
 mod clipboard;
+mod embed;
 mod error;
 mod events;
 mod files;
@@ -56,7 +58,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+pub use attachment::*;
 pub use clipboard::*;
+pub use embed::*;
 pub use error::{CoreError, CoreResult, ErrorCode, NameProblem};
 pub use events::{
     EVENT_NAMES, IndexChangedPayload, LinksFlushRequestedPayload, LinksPendingPayload,

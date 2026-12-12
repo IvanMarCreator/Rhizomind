@@ -26,6 +26,8 @@ macro_rules! with_core_commands {
             tree_list,
             note_create,
             note_create_from_template,
+            attachment_insert,
+            embed_read,
             folder_create,
             entry_rename,
             entry_move,
@@ -57,6 +59,7 @@ macro_rules! with_core_commands {
             backlinks_list,
             tags_list,
             tag_notes,
+            vault_search,
             // Обновление ссылок при переименовании, выпуск 0.2
             relink_preview,
             relink_answer,

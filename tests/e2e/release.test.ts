@@ -509,15 +509,30 @@ describe('сценарий выпуска 0.1: от первого запуск�
     await b.waitUntil(async () => (await headerPath(b)) === 'Проекты / Встреча команды', { timeout: 5_000 });
   });
 
-  it('С3.2: не-Markdown файлы видны с меткой типа и не открываются', async () => {
+  it('С3.2, 0.3: PNG виден с меткой типа, повреждённый файл показывает причину и сохраняет открытую заметку', async () => {
     const b = browser();
+    const notePath = path.join(work, 'Проекты', 'Встреча команды.md');
+    const originalBytes = readFileSync(notePath);
+    const originalText = await editorText(b);
     writeFileSync(path.join(work, 'схема.png'), 'PNG');
-    await row(b, 'схема').waitForExist({ timeout: 3_000 });
-    expect(await row(b, 'схема').getText()).toContain('PNG');
-    await row(b, 'схема').click();
-    await b.pause(500);
+    const attachment = row(b, 'схема');
+    await attachment.waitForExist({ timeout: 3_000 });
+    expect(await attachment.getText()).toContain('PNG');
+    await attachment.click();
+    const preview = b.$('[role="dialog"][aria-label="схема.png"]');
+    await preview.waitForDisplayed({ timeout: 5_000 });
+    try {
+      await b.waitUntil(async () => (await preview.getText()).includes('Файл повреждён или имеет другой формат'), { timeout: 5_000 });
+      expect(await preview.$('img').isExisting()).toBe(false);
+      await shot(b, 'attachment');
+    } finally {
+      await b.keys('Escape');
+      await preview.waitForExist({ reverse: true, timeout: 5_000 });
+    }
+    expect(await b.$('[role="tree"]').isFocused()).toBe(true);
     expect(await headerPath(b)).toBe('Проекты / Встреча команды');
-    await shot(b, 'attachment');
+    expect(await editorText(b)).toBe(originalText);
+    expect(readFileSync(notePath)).toEqual(originalBytes);
   });
 
   // ---- С3.3: редактор ----------------------------------------------------------

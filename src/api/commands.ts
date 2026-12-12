@@ -37,6 +37,8 @@ export const core = {
   // Файлы
   treeList: withoutRequest('tree_list'),
   noteCreate: withRequest('note_create'),
+  attachmentInsert: withRequest('attachment_insert'),
+  embedRead: withRequest('embed_read'),
   noteCreateFromTemplate: withRequest('note_create_from_template'),
   folderCreate: withRequest('folder_create'),
   entryRename: withRequest('entry_rename'),
@@ -74,6 +76,7 @@ export const core = {
   /** Пока индекс строится — `{ status: 'index_building', done, total }`. */
   backlinksList: withRequest('backlinks_list'),
   tagsList: withoutRequest('tags_list'),
+  vaultSearch: withRequest('vault_search'),
   tagNotes: withRequest('tag_notes'),
   // Обновление ссылок (0.2)
   /** Сколько заметок и ссылок перепишет переименование, и знак плана. */

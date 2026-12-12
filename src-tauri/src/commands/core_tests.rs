@@ -1281,6 +1281,52 @@ fn settings_new_note_folder_must_be_a_vault_path() {
 
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
+fn attachment_folder_rules_only_accept_existing_visible_vault_directories() {
+    let app = app();
+    let w = window(&app, "attachments");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("хранилище");
+    put(&root, "Файлы/Картинки/Образец.png", b"old");
+    open_vault(
+        &app,
+        "attachments",
+        "attach-rules",
+        &root,
+        trash_into(dir.path().join("bin"), true),
+    );
+    let mut settings = invoke(&w, "settings_read", json!({})).unwrap()["settings"].clone();
+    assert!(settings.get("attachment_folders").is_none());
+    settings["attachment_folders"] = json!({ "png": ["Файлы","Картинки"], "pdf": [] });
+    call(
+        &w,
+        "settings_write",
+        json!({ "settings": settings.clone() }),
+    )
+    .expect("папки по типам");
+    assert_eq!(
+        invoke(&w, "settings_read", json!({})).unwrap()["settings"]["attachment_folders"],
+        settings["attachment_folders"]
+    );
+    for bad in [
+        json!({"png":[".."]}),
+        json!({"png":[".rhizomind"]}),
+        json!({"png":["Пропала"]}),
+        json!({"../jpg":[]}),
+    ] {
+        settings["attachment_folders"] = bad;
+        assert!(call(&w, "settings_write", json!({"settings":settings.clone()})).is_err());
+    }
+    settings["attachment_folders"] = json!({});
+    call(&w, "settings_write", json!({"settings":settings})).expect("сброс");
+    assert!(
+        invoke(&w, "settings_read", json!({})).unwrap()["settings"]
+            .get("attachment_folders")
+            .is_none()
+    );
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
 fn template_settings_and_copy_preserve_the_selected_bytes() {
     let app = app();
     let w = window(&app, "templates");
@@ -1323,6 +1369,97 @@ fn template_settings_and_copy_preserve_the_selected_bytes() {
     other["name"] = json!("Запрет.md");
     assert!(call(&w, "note_create_from_template", other).is_err());
     assert!(!root.join("Запрет.md").exists());
+}
+
+#[test]
+fn embed_resolves_attachments_and_existing_notes_without_creating_any_file() {
+    let app = app();
+    let w = window(&app, "embeds");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vault");
+    put(&root, "Наблюдатель.md", b"source");
+    put(&root, "Схема.PNG.md", b"explicit note");
+    put(
+        &root,
+        "Схема.PNG",
+        include_bytes!("../../../tests/fixtures/embeds/sample.png"),
+    );
+    let jpeg = include_bytes!("../../../tests/fixtures/embeds/sample.jpg");
+    put(&root, "Фото.JpEg", jpeg);
+    put(&root, "А/Дубль.JPG", jpeg);
+    put(&root, "Б/Дубль.jpg", jpeg);
+    put(&root, "А/План.md", b"first");
+    put(&root, "Б/План.md", b"second");
+    open_vault(
+        &app,
+        "embeds",
+        "embeds",
+        &root,
+        trash_into(dir.path().join("bin"), true),
+    );
+    let from = json!(["Наблюдатель.md"]);
+    let embed = |target: &str| {
+        call(
+            &w,
+            "embed_read",
+            json!({"source":{"kind":"target","from":from,"target":target}}),
+        )
+        .unwrap()
+    };
+    assert_eq!(embed("схема.PNG")["kind"], "image");
+    assert_eq!(embed("схема.PNG.md")["text"], "explicit note");
+    assert_eq!(embed("фото.JPEG")["kind"], "image");
+    assert_eq!(embed("Дубль.jpg")["reason"], "ambiguous");
+    assert_eq!(embed("А/Дубль.jpg")["kind"], "image");
+    let usual = call(&w, "links_resolve", json!({"from":from,"targets":["План"]})).unwrap();
+    assert_eq!(embed("План")["path"], usual["results"][0]["path"]);
+    for target in [
+        "Нет",
+        "../Нет",
+        "https://example.invalid/файл.png",
+        ".rhizomind/Закрыто",
+    ] {
+        assert_eq!(embed(target)["kind"], "unavailable");
+    }
+    assert!(!root.join("Нет.md").exists());
+}
+
+#[test]
+fn attachment_clipboard_rejects_a_supplied_external_path_before_reading_the_os() {
+    let invalid = json!({"note":["Заметка.md"], "source":{"kind":"clipboard","path":["C:/внешний/файл.png"]}, "name":"Фото.png"});
+    assert!(serde_json::from_value::<AttachmentRequest>(invalid).is_err());
+}
+
+#[test]
+fn attachment_copies_an_internal_file_and_rejects_external_components() {
+    let app = app();
+    let w = window(&app, "attachments");
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    put(&vault, "Работа/План.md", b"note");
+    put(&vault, "Исходники/Карта.png", b"\x89PNG\0\xff");
+    open_vault(
+        &app,
+        "attachments",
+        "attachments",
+        &vault,
+        trash_into(dir.path().join("bin"), true),
+    );
+    let request = json!({"note":["Работа","План.md"], "source":{"kind":"file","path":["Исходники","Карта.png"]}, "name":"Карта.png"});
+    let created = call(&w, "attachment_insert", request.clone()).expect("вложение");
+    assert_eq!(
+        created,
+        json!({"outcome":"created","path":["Работа","Карта.png"],"target":"Работа/Карта.png"})
+    );
+    assert_eq!(
+        std::fs::read(vault.join("Работа/Карта.png")).unwrap(),
+        b"\x89PNG\0\xff"
+    );
+    let another = call(&w, "attachment_insert", request.clone()).expect("коллизия");
+    assert_eq!(another["path"], json!(["Работа", "Карта 2.png"]));
+    let mut external = request;
+    external["source"]["path"] = json!(["..", "secret.png"]);
+    assert!(call(&w, "attachment_insert", external).is_err());
 }
 
 /// Ждёт готовности индекса окна (`index_status`).
@@ -1386,6 +1523,42 @@ fn backlinks(w: &WebviewWindow<MockRuntime>, path: &[&str]) -> Backlinks {
 fn utf16_slice(text: &str, from: u32, to: u32) -> String {
     let units: Vec<u16> = text.encode_utf16().collect();
     String::from_utf16(&units[from as usize..to as usize]).expect("UTF-16")
+}
+
+#[test]
+fn vault_search_all_words_filters_and_current_line() {
+    let app = app();
+    let (w, _dir, _root) = indexed_vault(
+        &app,
+        "search",
+        &[
+            (
+                "Работа/Квартал/План.md",
+                "---\ntags: [проект]\n---\nПосле проверки отчёт готов",
+            ),
+            ("Работа/Проверка отчёт.md", "Только имя"),
+            ("Работа-архив/План.md", "После проверки отчёт #проект"),
+            ("Работа/Другой.md", "После проверки #проект"),
+        ],
+    );
+    let search = |request| invoke(&w, "vault_search", json!({"request":request})).expect("поиск");
+    let result = search(json!({"text":"проверка отчёт","folder":["Работа"],"tag":"проект"}));
+    assert_eq!(result["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result["items"][0]["path"],
+        json!(["Работа", "Квартал", "План.md"])
+    );
+    assert_eq!(result["items"][0]["location"]["line"], 4);
+    assert_eq!(
+        result["items"][0]["location"]["snippet"],
+        "После проверки отчёт готов"
+    );
+    let by_title = search(json!({"text":"Проверка отчёт"}));
+    assert_eq!(
+        by_title["items"][0]["path"],
+        json!(["Работа", "Проверка отчёт.md"])
+    );
+    assert!(by_title["items"][0]["location"].is_null());
 }
 
 #[test]
@@ -1567,9 +1740,14 @@ fn backlinks_forged_index_positions_do_not_panic() {
         crate::index::rebuild(&vault, &index, &|_| {}).expect("индекс");
         crate::index::store::IndexStore::new().write_now(&vault, &index);
     }
-    let file = root.join(".rhizomind").join("index.json");
-    let mut json: Value =
-        serde_json::from_slice(&std::fs::read(&file).expect("индекс")).expect("JSON");
+    let file = root.join(".rhizomind").join("index.db");
+    let db = rusqlite::Connection::open(file).expect("тестовый индекс");
+    let raw: Vec<u8> = db
+        .query_row("SELECT snapshot FROM link_index WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut json: Value = serde_json::from_slice(&raw).unwrap();
     let size = std::fs::metadata(root.join("Подмена.md"))
         .expect("файл")
         .len();
@@ -1594,7 +1772,12 @@ fn backlinks_forged_index_positions_do_not_panic() {
         forged(0, 6),           // не ссылка
         forged(13, 25),         // настоящая ссылка `[[Узел]]`
     ]);
-    std::fs::write(&file, serde_json::to_vec(&json).expect("JSON")).expect("подмена");
+    db.execute(
+        "UPDATE link_index SET snapshot=?1 WHERE id=1",
+        [serde_json::to_vec(&json).unwrap()],
+    )
+    .unwrap();
+    drop(db);
 
     let w = window(&app, "forged");
     open_vault(

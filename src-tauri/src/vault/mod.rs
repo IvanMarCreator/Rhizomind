@@ -28,8 +28,19 @@
 //! сделан. Это известное ограничение до перехода на эти ОС (ADR 0006,
 //! уточнение 25.10.2026).
 
+#[cfg(target_os = "linux")]
+#[path = "anchored/linux.rs"]
+mod anchored;
+#[cfg(windows)]
+#[path = "anchored/windows.rs"]
+mod anchored;
 pub(crate) mod atomic;
+mod attachment;
+mod clipboard_path;
 mod contour;
+#[cfg(any(windows, target_os = "linux"))]
+mod copy;
+mod embed;
 pub(crate) mod fsops;
 mod local_time;
 mod settings;
@@ -46,6 +57,7 @@ use crate::commands::{
     TrashOutcome, TreeEntry, VaultPath, Workspace,
 };
 
+pub(crate) use attachment::AttachmentInput;
 pub use contour::{SERVICE_DIR, check_component, is_service_dir};
 pub use settings::{SETTINGS_FORMAT_VERSION, SettingsFile};
 
@@ -120,6 +132,8 @@ pub struct OpenOptions {
 /// главного потока.
 pub struct Vault {
     contour: Contour,
+    /// Имя 8.3 самого корня, полученное от Windows при открытии хранилища.
+    clipboard_short_root: Option<PathBuf>,
     /// `.rhizomind/` — канонический путь, проверен при открытии.
     service: PathBuf,
     /// Свои записи — общий журнал с наблюдателем за папкой.
@@ -224,8 +238,13 @@ impl Vault {
             let handle = contour::open_dir(&dir).map_err(io_error)?;
             contour.check_opened(&handle, &dir, true)?;
         }
+        #[cfg(windows)]
+        let clipboard_short_root = contour::short_root_name(&root).filter(|short| short != &root);
+        #[cfg(not(windows))]
+        let clipboard_short_root = None;
         let vault = Self {
             contour,
+            clipboard_short_root,
             service,
             own_writes: options.own_writes,
             trash_backend: options.trash,
@@ -458,6 +477,48 @@ impl Vault {
             version,
             read_only,
         })
+    }
+
+    /// Текущий текст для поисковой выдачи. Для просмотра строки не нужны
+    /// настройки редактирования или хэш для будущего сохранения заметки.
+    pub(crate) fn read_search_text(&self, path: &VaultPath) -> CoreResult<String> {
+        let abs = self.contour.resolve(path)?;
+        require_note_name(path)?;
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let file = options.open(&abs).map_err(io_error)?;
+        contour::check_opened_at(&file, &abs)?;
+        let meta = file.metadata().map_err(io_error)?;
+        if !meta.is_file() {
+            return Err(CoreError::new(ErrorCode::NotANote));
+        }
+        let limit = crate::commands::limits::MAX_NOTE_BYTES;
+        if meta.len() > limit {
+            contour::check_opened_at(&file, &abs)?;
+            return Ok(String::new());
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        (&file)
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        contour::check_opened_at(&file, &abs)?;
+        // Между metadata и read файл мог вырасти.
+        if bytes.len() as u64 > limit {
+            return Ok(String::new());
+        }
+        Ok(text::decode(&bytes).text)
     }
 
     /// Текст, версия и дата создания одной изменившейся заметки, взятые из
@@ -1214,23 +1275,48 @@ impl Vault {
         })
     }
 
+    /// Существующая видимая папка, выбранная в настройках открытого хранилища.
+    fn check_selected_folder(&self, path: &VaultPath) -> CoreResult<()> {
+        path.check()?;
+        if path.components().iter().any(|part| part.starts_with('.')) {
+            return Err(contour::invalid_path());
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let relative: std::path::PathBuf = path.components().iter().collect();
+            anchored::Root::open(self.root())?.dir(&relative)?;
+            Ok(())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        self.existing_dir(path).map(|_| ())
+    }
+
     /// Записывает настройки хранилища атомарно ([`SettingsFile::update`]).
     /// Испорченный файл (не разобрался, больше 4 МБ) не затирается молча:
     /// сначала копия `settings.json.bak` (`.bak.2`, … — без затирания
     /// прежних копий).
     pub fn write_settings(&self, settings: &Settings) -> CoreResult<()> {
         let (mut file, broken) = self.read_settings_state()?;
+        let current = file.to_settings();
         if let Some(folder) = &settings.template_folder
-            && file.to_settings().template_folder.as_ref() != Some(folder)
+            && current.template_folder.as_ref() != Some(folder)
         {
-            self.check_template_folder(folder)?;
+            self.check_selected_folder(folder)?;
         }
-        if broken {
-            self.backup_service_file(SETTINGS_FILE)?;
+        for (ext, folder) in &settings.attachment_folders {
+            if current.attachment_folders.get(ext) != Some(folder) {
+                self.check_selected_folder(folder)?;
+            }
         }
         file.update(settings);
         let bytes =
             serde_json::to_vec_pretty(&file).map_err(|_| CoreError::new(ErrorCode::IoFailed))?;
+        if bytes.len() as u64 > MAX_SERVICE_FILE_BYTES {
+            return Err(CoreError::invalid_argument("settings"));
+        }
+        if broken {
+            self.backup_service_file(SETTINGS_FILE)?;
+        }
         self.write_service_file(SETTINGS_FILE, &bytes)
     }
 
@@ -1287,8 +1373,7 @@ impl Vault {
         self.write_service_file(WORKSPACE_FILE, &bytes)
     }
 
-    /// Атомарно пишет служебный файл `.rhizomind/<name>` (в том числе
-    /// индекс, `index::store`). Служебная папка
+    /// Атомарно пишет служебный файл `.rhizomind/<name>`. Служебная папка
     /// проверена по дескриптору, временный файл — тоже (до записи байтов);
     /// файл-ссылка не заменяется (`outside_vault`).
     pub(crate) fn write_service_file(&self, name: &str, bytes: &[u8]) -> CoreResult<()> {
@@ -1333,6 +1418,46 @@ impl Vault {
         }
     }
 
+    /// SQLite не получает путь к файлам. Сохранение готового образа и удаление
+    /// старого производного файла выполняются в закреплённом служебном каталоге.
+    pub(crate) fn publish_search_index(&self, bytes: &[u8]) -> CoreResult<()> {
+        #[cfg(any(windows, target_os = "linux"))]
+        return self.publish_search_index_with(bytes, || {});
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = bytes;
+            Err(CoreError::new(ErrorCode::IoFailed))
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn publish_search_index_with(
+        &self,
+        bytes: &[u8],
+        after_open: impl FnOnce(),
+    ) -> CoreResult<()> {
+        let root = anchored::Root::open(self.root())?;
+        let service = root.dir(Path::new(SERVICE_DIR))?;
+        let staging = root.dir(&Path::new(SERVICE_DIR).join(TMP_DIR))?;
+        after_open();
+        contour::check_opened_at(&service.file, &self.service)?;
+        contour::check_opened_at(&staging.file, &self.tmp_dir())?;
+        for name in [
+            crate::index::store::FILE_NAME,
+            ServiceFile::LegacyIndex.name(),
+        ] {
+            match std::fs::symlink_metadata(service.path_for_io().join(name)) {
+                Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                    return Err(contour::outside_vault());
+                }
+                Ok(_) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        root.publish_index(&service, &staging, bytes)
+    }
+
     /// Открывает существующий служебный файл `file` в `.rhizomind/` для
     /// дописывания в конец (отметки журнала обновления ссылок). Имя
     /// фиксированное ([`ServiceFile`]); служебная папка проверена по
@@ -1371,6 +1496,8 @@ impl Vault {
 pub enum ServiceFile {
     /// Журнал обновления ссылок `link-update.json` (задача 0.2-4.5).
     LinkUpdate,
+    /// Производный индекс связей выпуска 0.2.
+    LegacyIndex,
 }
 
 impl ServiceFile {
@@ -1378,6 +1505,7 @@ impl ServiceFile {
     pub fn name(self) -> &'static str {
         match self {
             ServiceFile::LinkUpdate => "link-update.json",
+            ServiceFile::LegacyIndex => "index.json",
         }
     }
 }
