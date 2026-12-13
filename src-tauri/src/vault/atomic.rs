@@ -143,7 +143,7 @@ pub fn write_temp(
         return Err(io::Error::other("сбой посреди записи (тест)"));
     }
     temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
+    relink_phase!("temp.sync", temp.as_file().sync_all())?;
     Ok(temp.into_temp_path())
 }
 

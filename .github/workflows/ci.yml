@@ -5,7 +5,7 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!codex/qa-dec13-core-phases"]
   pull_request:
 
 permissions:

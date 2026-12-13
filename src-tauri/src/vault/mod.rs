@@ -795,35 +795,42 @@ impl Vault {
             if meta.permissions().readonly() {
                 return Err(RelinkFailureReason::Busy);
             }
-            let (disk, disk_hash) = self.read_for_rebuild(&abs, max_bytes)?;
+            let (disk, disk_hash) =
+                relink_phase!("file.read", self.read_for_rebuild(&abs, max_bytes))?;
             let Ok(text) = std::str::from_utf8(&disk) else {
                 return Err(RelinkFailureReason::NotUtf8);
             };
-            let Some(new_text) = build(text) else {
+            let Some(new_text) = relink_phase!("file.rewrite", build(text)) else {
                 return Ok(Rebuilt::Unchanged);
             };
             let bytes = new_text.into_bytes();
-            let temp = self.temp(atomic::Kind::Note, &bytes).map_err(io)?;
+            let temp =
+                relink_phase!("file.temp", self.temp(atomic::Kind::Note, &bytes)).map_err(io)?;
             atomic::temp_written_hook();
             let hash = blake3::hash(&bytes).to_hex().to_string();
-            before_replace(&disk_hash, &hash).map_err(io)?;
+            relink_phase!("file.journal", before_replace(&disk_hash, &hash)).map_err(io)?;
             // Повторная сверка перед заменой: внешняя правка — строим заново.
-            if self.disk_hash_and_size(&abs).map_err(io)? != (disk_hash, disk.len() as u64) {
+            if relink_phase!("file.recheck", self.disk_hash_and_size(&abs)).map_err(io)?
+                != (disk_hash, disk.len() as u64)
+            {
                 continue;
             }
             self.own_writes.record(path, &hash, bytes.len() as u64);
-            atomic::replace(temp, &abs).map_err(|e| rebuild_failure(&e))?;
+            relink_phase!("file.replace", atomic::replace(temp, &abs))
+                .map_err(|e| rebuild_failure(&e))?;
             replaced_hook();
             // Файл уже заменён: заметка записана, даже если версию с диска
             // прочитать не удалось (дата изменения тогда неизвестна).
             let size = bytes.len() as u64;
-            let version = self
-                .version_after_write(&abs, hash.clone(), size)
-                .unwrap_or(FileVersion {
-                    hash,
-                    size,
-                    modified_ms: 0,
-                });
+            let version = relink_phase!(
+                "file.version_after",
+                self.version_after_write(&abs, hash.clone(), size)
+            )
+            .unwrap_or(FileVersion {
+                hash,
+                size,
+                modified_ms: 0,
+            });
             return Ok(Rebuilt::Written(version));
         }
         Err(RelinkFailureReason::Busy)

@@ -430,7 +430,8 @@ impl WindowIndex {
         if update.ops.is_empty() && !update.rescan {
             return;
         }
-        let _serial = self.updates.lock().unwrap_or_else(PoisonError::into_inner);
+        let _serial = relink_phase!("index.write_lock", self.updates.lock())
+            .unwrap_or_else(PoisonError::into_inner);
         let (views, revision) = {
             let index = self.read();
             (index.views_revision(), index.revision())
@@ -439,7 +440,7 @@ impl WindowIndex {
         // удаления — по порядку; чтение — в конце, по состоянию диска.
         let mut reads: Vec<VaultPath> = Vec::new();
         {
-            let mut index = self.write();
+            let mut index = relink_phase!("index.write_lock", self.write());
             for op in update.ops {
                 match op {
                     Op::Read(path) => {
@@ -466,7 +467,7 @@ impl WindowIndex {
             .into_iter()
             .map(|path| {
                 let entry = if readable {
-                    read_current_document(vault, &path).ok()
+                    relink_phase!("index.read_document", read_current_document(vault, &path)).ok()
                 } else {
                     None
                 };
@@ -474,10 +475,12 @@ impl WindowIndex {
             })
             .collect();
         {
-            let mut index = self.write();
+            let mut index = relink_phase!("index.write_lock", self.write());
             for (path, entry) in read {
                 match entry {
-                    Some(entry) => index.upsert_document(path, entry),
+                    Some(entry) => {
+                        relink_phase!("index.upsert", index.upsert_document(path, entry))
+                    }
                     None => index.remove(&path),
                 }
             }

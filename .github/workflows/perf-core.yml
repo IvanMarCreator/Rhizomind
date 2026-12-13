@@ -1,23 +1,10 @@
-# Замеры ядра (задача 0.2-7.1, С2-8.3): индекс, запросы окна,
-# NoteList::replace_notes, переписывание ссылок (план и выполнение; «узел» и
-# папка на 1 000 заметок через команды — от ответа до links:updated) — тесты Rust
-# `perf_` в выпускной сборке, медиана 5 повторов, по одному тесту.
-# - push в любую ветку — 10 000 заметок, пределы С2-8.3 проверяются (тест
-#   падает с понятным сообщением);
-# - запуск вручную (workflow_dispatch, перед контрольными точками) — ещё и
-#   50 000 (цифры и превышения — в отчёт, без падения: окончательно — 0.5).
-# Отдельное задание, а не шаг verify: нарушенный предел не останавливает
-# сборку, сценарные тесты и замеры окна. Цифры — пометками прогона
-# (::notice / ::error), их видно без входа в GitHub (API пометок проверки).
-# Только Windows: С2-8.3 проверяет пределы на windows-latest, Linux — справочно.
-# Без секретов и сторонних сервисов; права только на чтение кода.
-# Все actions закреплены по SHA коммита (ADR 0009); версия — в комментарии.
-name: perf-core
+# Две независимые машины, на каждой штатная серия perf_ на 10 000 заметок.
+# Только тест команд печатает RELINK_PHASE для пяти переименований и пяти переносов.
+name: perf-core-relink-phases
 
 on:
   push:
-    branches: ["**"]
-  workflow_dispatch:
+    branches: [codex/qa-dec13-core-phases]
 
 permissions:
   contents: read
@@ -27,9 +14,13 @@ env:
 
 jobs:
   perf-core:
-    name: perf-core (windows-latest)
+    name: Профиль переименования (Windows 10k, серия ${{ matrix.series }})
     runs-on: windows-latest
-    timeout-minutes: 120  # холодный кэш Rust ~25 мин; 50 000 — ещё ~20 мин
+    strategy:
+      fail-fast: false
+      matrix:
+        series: [1, 2]
+    timeout-minutes: 120
     steps:
       - name: Получить код
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,8 +50,14 @@ jobs:
           npm ci
           npm run build:ui
 
-      - name: Замеры ядра
+      - name: Выполнить все десять проверок ядра с замерами переименования и переноса
         shell: bash
         env:
-          RHIZOMIND_PERF_50K: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
-        run: cargo test -p rhizomind --release --locked --lib -- --ignored --nocapture --test-threads=1 perf_
+          RHIZOMIND_RELINK_PHASES: '1'
+          RHIZOMIND_PERF_50K: '0'
+        run: |
+          set -e
+          set -o pipefail
+          cargo test -p rhizomind --release --locked --lib -- --ignored --nocapture --test-threads=1 perf_ 2>&1 | tee "$RUNNER_TEMP/relink-phases.log"
+          grep -Fq 'running 10 tests' "$RUNNER_TEMP/relink-phases.log"
+          test "$(grep -Fc 'RELINK_PHASE {' "$RUNNER_TEMP/relink-phases.log")" -eq 10
