@@ -12,10 +12,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - name: Скрипты аудита из коммита сборки выпуска
+      - name: Скрипты аудита с независимыми номерами процессов в тестовых данных
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 8545a1fc86f875995eec62ebbf43226baf85c2b5
+          ref: 28351fa8aa766076da0e66b4eb31d62998152f90
           persist-credentials: false
 
       - name: Получить артефакт выпуска 0.3.0
