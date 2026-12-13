@@ -1,6 +1,5 @@
-# Две независимые машины, на каждой штатная серия perf_ на 10 000 заметок.
-# Только тест команд печатает RELINK_PHASE для пяти переименований и пяти переносов.
-name: perf-core-relink-phases
+# Один исполнитель и один тестовый EXE. A — обычная запись, B — уже готовые строки.
+name: perf-core-relink-start-abba
 
 on:
   push:
@@ -14,12 +13,8 @@ env:
 
 jobs:
   perf-core:
-    name: Профиль переименования (Windows 10k, серия ${{ matrix.series }})
+    name: Сравнить запись журнала на Windows (10 000 заметок, ABBA)
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        series: [1, 2]
     timeout-minutes: 120
     steps:
       - name: Получить код
@@ -50,14 +45,63 @@ jobs:
           npm ci
           npm run build:ui
 
-      - name: Выполнить все десять проверок ядра с замерами переименования и переноса
+      - name: Проверить журнал и измерить четыре серии по пять повторов
         shell: bash
         env:
           RHIZOMIND_RELINK_PHASES: '1'
           RHIZOMIND_PERF_50K: '0'
         run: |
-          set -e
-          set -o pipefail
-          cargo test -p rhizomind --release --locked --lib -- --ignored --nocapture --test-threads=1 perf_ 2>&1 | tee "$RUNNER_TEMP/relink-phases.log"
-          grep -Fq 'running 10 tests' "$RUNNER_TEMP/relink-phases.log"
-          test "$(grep -Fc 'RELINK_PHASE {' "$RUNNER_TEMP/relink-phases.log")" -eq 10
+          set -euo pipefail
+          failed=0
+          binary=''
+          regression="$RUNNER_TEMP/relink-lab-tests.log"
+          cargo test -p rhizomind --release --locked --lib -- --test-threads=1 --exact \
+            relink::journal::tests::lab_only_ready_starts_share_one_sync \
+            relink::journal::tests::lab_partial_batch_poisons_writer_until_recovery \
+            relink::journal::start_lab::tests::arrivals_during_sync_belong_to_the_next_sync_and_error_stops_everyone \
+            2>&1 | tee "$regression" || failed=1
+          grep -Fq 'test result: ok. 3 passed;' "$regression" || failed=1
+
+          # Даже при нарушении штатного порога записываем все четыре серии.
+          for label in 1-A 2-B 3-B 4-A; do
+            lab=0
+            if [[ "$label" == *-B ]]; then lab=1; fi
+            log="$RUNNER_TEMP/relink-$label.log"
+            {
+              echo "LABEL $label RHIZOMIND_START_LAB=$lab"
+              RHIZOMIND_START_LAB="$lab" cargo test -p rhizomind --release --locked --lib -- --ignored --nocapture --test-threads=1 --exact commands::note_list_perf::perf_relink_rename_move_via_commands
+            } 2>&1 | tee "$log" || failed=1
+
+            if ! digest=$(node - "$log" <<'NODE'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const { createHash } = require('node:crypto');
+          const { stripVTControlCharacters } = require('node:util');
+          const text = stripVTControlCharacters(fs.readFileSync(process.argv[2], 'utf8'));
+          assert.match(text, /^running 1 test\r?$/m);
+          const exe = /Running unittests .*? \((.+\.exe)\)/.exec(text);
+          assert.ok(exe, 'Не найден путь тестового EXE');
+          const events = [...text.matchAll(/RELINK_PHASE ([^\r\n]*)/g)];
+          assert.equal(events.length, 10, 'Должно быть пять переименований и пять переносов');
+          for (const [i, [, line]] of events.entries()) {
+            const { repeat, notes, total_ms, phases } = JSON.parse(line);
+            assert.equal(repeat, Math.floor(i / 2) + 1);
+            assert.ok(i % 2 === 0 ? notes === 100 : Number.isInteger(notes) && notes > 100);
+            assert.ok(Number.isFinite(total_ms) && total_ms > 0);
+            assert.ok(phases['journal.start_io'][0] > 0);
+          }
+          console.log(createHash('sha256').update(fs.readFileSync(exe[1])).digest('hex'));
+          NODE
+            ); then
+              echo "::error::Серия $label не прошла проверку полноты или EXE"
+              failed=1
+              continue
+            fi
+            echo "LABEL $label SHA-256=$digest"
+            if [[ -n "$binary" && "$digest" != "$binary" ]]; then
+              echo "::error::В серии $label изменился тестовый EXE"
+              failed=1
+            fi
+            binary="$digest"
+          done
+          exit "$failed"
