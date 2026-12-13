@@ -121,11 +121,29 @@ try {
   Check 'полнота: CSV без столбцов PID, Path… — причина названа' ((@(Get-ProcmonGap $rCols) -join '; ') -like '*нет столбцов PID, Path, Result, Detail*') (@(Get-ProcmonGap $rCols) -join '; ')
 
   # Пробная запись
-  $pOk = Test-ProcmonProbe -CsvPath (Join-Path $PSScriptRoot 'fixtures\procmon-probe-ok.csv') -ProbePid 99999
-  Check 'проба: тестовый процесс найден по метке, классы File, Registry, Process есть — проходит' ($pOk.Ok -and ($pOk.Pids -contains 4242)) "$($pOk.Reason) pids=$($pOk.Pids -join ',')"
-  Check 'проба: события тестового процесса посчитаны по классам' ($pOk.Classes.File -eq 2 -and $pOk.Classes.Registry -eq 2 -and $pOk.Classes.Process -eq 4) (Format-ClassCounter $pOk.Classes)
-  $pOwner = Test-ProcmonProbe -CsvPath (Join-Path $PSScriptRoot 'fixtures\procmon-no-app.csv') -ProbePid 4242
-  Check 'проба: журнал без событий тестового процесса — не проходит, причина «отбрасывает события»' ((-not $pOwner.Ok) -and $pOwner.Reason -like '*нет ни одного события тестового процесса*отбрасывает*') $pOwner.Reason
+  # В run-unattended.ps1 номер cmd.exe выдаёт Windows. Чужие процессы
+  # заглушек получают отрицательные номера. Проверяем и прежние номера,
+  # которые могли совпасть с номером cmd.exe.
+  $probeOk = Join-Path $PSScriptRoot 'fixtures\procmon-probe-ok.csv'
+  $other = Import-Csv -LiteralPath $probeOk -Encoding UTF8 | Where-Object { $_.'Process Name' -ne 'cmd.exe' }
+  Check 'проба: PID посторонних процессов отрицательны' (@($other | Where-Object { [int]$_.PID -ge 0 }).Count -eq 0)
+  foreach ($probeId in @(99999, 3000, 1312)) {
+    $pOk = Test-ProcmonProbe -CsvPath $probeOk -ProbePid $probeId
+    Check "проба: при PID $probeId тестовый процесс найден по метке" ($pOk.Ok -and ($pOk.Pids -contains 4242)) "$($pOk.Reason) pids=$($pOk.Pids -join ',')"
+    Check "проба: при PID $probeId учтены только восемь событий тестового процесса" (
+      $pOk.Rows -eq 10 -and $pOk.ProbeRows -eq 8 -and $pOk.Classes.Network -eq 0 -and
+      $pOk.Classes.File -eq 2 -and $pOk.Classes.Registry -eq 2 -and $pOk.Classes.Process -eq 4
+    ) (Format-ClassCounter $pOk.Classes)
+  }
+  $noApp = Join-Path $PSScriptRoot 'fixtures\procmon-no-app.csv'
+  Check 'проба: все чужие PID в журнале без приложения отрицательны' (@(Import-Csv -LiteralPath $noApp -Encoding UTF8 | Where-Object { [int]$_.PID -ge 0 }).Count -eq 0)
+  foreach ($probeId in @(4242, 1312, 8120, 6044)) {
+    $pOwner = Test-ProcmonProbe -CsvPath $noApp -ProbePid $probeId
+    Check "проба: PID $probeId отсутствует среди пяти сетевых событий, причина «отбрасывает события»" (
+      -not $pOwner.Ok -and $pOwner.Rows -eq 5 -and $pOwner.AllClasses.Network -eq 5 -and $pOwner.ProbeRows -eq 0 -and
+      $pOwner.Reason -like '*нет ни одного события тестового процесса cmd.exe*отбрасывает*'
+    ) $pOwner.Reason
+  }
   $fileOnly = Join-Path $tmp 'probe-file-only.csv'
   @('"Time of Day","Process Name","PID","Operation","Path","Result","Detail"',
     '"10:00:00","cmd.exe","77","CreateFile","C:\x\procmon-probe.txt","SUCCESS","OpenResult: Created"') | Set-Content -LiteralPath $fileOnly -Encoding UTF8
