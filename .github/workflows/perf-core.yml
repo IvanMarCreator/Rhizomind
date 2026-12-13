@@ -16,7 +16,7 @@ name: perf-core
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!codex/qa-portable-03"]
   workflow_dispatch:
 
 permissions:
