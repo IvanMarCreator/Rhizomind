@@ -105,6 +105,7 @@ impl Fx {
     }
 
     fn run(&self, plan: &RelinkPlan, renames: &[PathRename]) -> RunReport {
+        let _lab = crate::relink_probe::generated(&self.dir, &self.root());
         let links = self.links();
         run(&self.vault, &links.view(), plan, renames, &mut |_, _| {})
     }

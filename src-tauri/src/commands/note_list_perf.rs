@@ -449,6 +449,7 @@ fn perf_relink_rename_move_via_commands() {
         for repeat in 0..REPEATS {
             let root = dir.path().join(format!("vault-{repeat}"));
             copy_dir(&pristine, &root);
+            let _lab = crate::relink_probe::generated(&dir, &root);
             let app = app();
             let label = format!("perf-relink-{notes}-{repeat}");
             let w = window(&app, &label);

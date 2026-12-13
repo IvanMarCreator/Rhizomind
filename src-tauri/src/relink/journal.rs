@@ -41,6 +41,10 @@ use super::{NotePlan, PlannedLink};
 use crate::commands::{CoreError, CoreResult, ErrorCode, PathRename, VaultPath};
 use crate::vault::{ServiceAppend, ServiceFile, ServiceRead, Vault};
 
+#[cfg(test)]
+#[path = "start_lab.rs"]
+mod start_lab;
+
 /// Файл журнала.
 const FILE: ServiceFile = ServiceFile::LinkUpdate;
 /// Версия формата журнала.
@@ -150,6 +154,8 @@ pub struct Writer {
     file: std::sync::Mutex<Option<ServiceAppend>>,
     #[cfg(test)]
     mark_bytes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    lab: Option<start_lab::Ready>,
 }
 
 impl Writer {
@@ -178,11 +184,26 @@ impl Writer {
         // Одна целая строка и её sync под одним замком для обеих заметок.
         // После частичной записи дописывать нельзя до восстановления хвоста.
         #[cfg(test)]
+        let ready = self
+            .lab
+            .as_ref()
+            .filter(|_| sync)
+            .map(|lab| (lab, lab.enqueue(&line)));
+        #[cfg(test)]
         let waiting = crate::relink_probe::WaitingStart::before_lock(sync);
         let mut file =
             relink_phase!("journal.mutex", self.file.lock()).unwrap_or_else(|err| err.into_inner());
         #[cfg(test)]
         drop(waiting);
+        #[cfg(test)]
+        if let Some((lab, ticket)) = ready {
+            return lab.flush(&ticket, &mut file, |stream, bytes| {
+                relink_phase!("journal.start_io", stream.append(bytes, true))?;
+                self.mark_bytes
+                    .fetch_add(bytes.len(), std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            });
+        }
         let stream = file
             .as_mut()
             .ok_or_else(|| CoreError::new(ErrorCode::IoFailed))?;
@@ -239,6 +260,12 @@ pub fn start(vault: &Vault, renames: &[PathRename], notes: &[NotePlan]) -> CoreR
     }
     vault.write_service_file(FILE.name(), &bytes)?;
     count(bytes.len());
+    #[cfg(test)]
+    if crate::relink_probe::start_lab_enabled(vault.root()) {
+        let mut writer = open_writer(vault)?;
+        writer.lab = Some(start_lab::Ready::default());
+        return Ok(writer);
+    }
     open_writer(vault)
 }
 
@@ -262,6 +289,8 @@ fn open_writer(vault: &Vault) -> CoreResult<Writer> {
         file: std::sync::Mutex::new(Some(vault.open_service_append(FILE)?)),
         #[cfg(test)]
         mark_bytes: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        lab: None,
     })
 }
 
@@ -367,6 +396,126 @@ mod tests {
 
     fn p(path: &str) -> VaultPath {
         VaultPath::from_components(path.split('/'))
+    }
+
+    #[test]
+    fn lab_only_ready_starts_share_one_sync() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let notes: Vec<_> = (0..3)
+            .map(|i| NotePlan {
+                path: p(&format!("{i}.md")),
+                links: vec![],
+            })
+            .collect();
+        let mut writer = start(&vault, &[], &notes).unwrap();
+        assert!(writer.lab.is_none());
+        writer.lab = Some(start_lab::Ready::default());
+        let lab = writer.lab.as_ref().unwrap();
+        let blocked = writer.file.lock().unwrap();
+        std::thread::scope(|scope| {
+            let writer = &writer;
+            let calls: Vec<_> = (0..3)
+                .map(|i| {
+                    scope.spawn(move || writer.started(i, &format!("from{i}"), &format!("to{i}")))
+                })
+                .collect();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while lab.queued_lines() < 3 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert!(calls.iter().all(|c| !c.is_finished()));
+            drop(blocked);
+            for call in calls {
+                call.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(lab.synced.load(SeqCst), 1);
+        writer.started(0, "retry", "final").unwrap();
+        assert_eq!(lab.synced.load(SeqCst), 2);
+        writer.done(1);
+        assert_eq!(lab.synced.load(SeqCst), 2);
+        drop(writer);
+        let Read::Found(journal) = read(&vault) else {
+            panic!("журнал не прочитан")
+        };
+        for i in 0..3 {
+            let rows = &journal.started[&i];
+            assert_eq!(rows.len(), if i == 0 { 2 } else { 1 });
+            assert_eq!(
+                rows[0],
+                Started {
+                    before: format!("from{i}"),
+                    after: format!("to{i}")
+                }
+            );
+        }
+        assert_eq!(
+            journal.started[&0][1],
+            Started {
+                before: "retry".into(),
+                after: "final".into()
+            }
+        );
+        assert_eq!(journal.done, HashSet::from([1]));
+    }
+
+    #[test]
+    fn lab_partial_batch_poisons_writer_until_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let notes = [
+            NotePlan {
+                path: p("a.md"),
+                links: vec![],
+            },
+            NotePlan {
+                path: p("b.md"),
+                links: vec![],
+            },
+        ];
+        let mut writer = start(&vault, &[], &notes).unwrap();
+        writer.lab = Some(start_lab::Ready::default());
+        let lab = writer.lab.as_ref().unwrap();
+        let a = lab.enqueue(b"{\"start\":{\"note\":0,\"before\":\"a\",\"after\":\"b\"}}\n");
+        let b = lab.enqueue(b"{\"start\":{\"note\":1,\"before\":\"x\",\"after\":\"y\"}}\n");
+        let mut file = writer.file.lock().unwrap();
+        let failure = lab.flush(&a, &mut file, |stream, bytes| {
+            stream.append(&bytes[..bytes.len() - 5], true)?;
+            Err(CoreError::new(ErrorCode::IoFailed))
+        });
+        assert_eq!(failure, Err(CoreError::new(ErrorCode::IoFailed)));
+        assert_eq!(b.get(), Some(&failure));
+        assert!(file.is_none());
+        drop(file);
+        assert!(writer.started(1, "late", "late").is_err());
+        writer.done(0);
+        drop(writer);
+        let Read::Found(journal) = read(&vault) else {
+            panic!("потерян заголовок")
+        };
+        assert!(journal.done.is_empty());
+        assert_eq!(journal.started.len(), 1);
+        assert!(journal.repair_prefix.is_some());
+        let repaired = reopen(&vault, &journal).unwrap();
+        assert!(repaired.lab.is_none());
+        repaired.started(1, "x", "y").unwrap();
+        drop(repaired);
+        let Read::Found(complete) = read(&vault) else {
+            panic!("ошибка восстановления")
+        };
+        assert_eq!(complete.started.len(), 2);
+        assert_eq!(complete.started[&0], journal.started[&0]);
+        assert_eq!(
+            complete.started[&1],
+            [Started {
+                before: "x".into(),
+                after: "y".into()
+            }]
+        );
+        assert!(complete.repair_prefix.is_none());
     }
 
     #[test]

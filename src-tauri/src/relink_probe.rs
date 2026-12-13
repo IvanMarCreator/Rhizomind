@@ -1,6 +1,7 @@
 //! Числовые замеры только внутри штатного теста команд в выпускном профиле.
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
@@ -8,6 +9,35 @@ use std::time::Instant;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STATS: LazyLock<Mutex<Stats>> = LazyLock::new(Mutex::default);
 static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+// Только явно зарегистрированные тестовые папки. Поток команды отличается
+// от потока теста. Регистрация снимается при выходе из текущего повтора.
+static LAB_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+pub(crate) struct Generated(PathBuf);
+
+pub(crate) fn generated(dir: &tempfile::TempDir, root: &Path) -> Option<Generated> {
+    if std::env::var("RHIZOMIND_START_LAB").as_deref() != Ok("1") {
+        return None;
+    }
+    let root = dunce::canonicalize(root).unwrap();
+    assert_eq!(
+        root.parent().unwrap(),
+        dunce::canonicalize(dir.path()).unwrap()
+    );
+    LAB_ROOTS.lock().unwrap().push(root.clone());
+    Some(Generated(root))
+}
+
+impl Drop for Generated {
+    fn drop(&mut self) {
+        LAB_ROOTS.lock().unwrap().retain(|path| path != &self.0);
+    }
+}
+
+pub(crate) fn start_lab_enabled(root: &Path) -> bool {
+    LAB_ROOTS.lock().unwrap().iter().any(|path| path == root)
+}
 
 thread_local! {
     // Та же функция обновляет индекс в потоке наблюдателя. Измеряем только apply_own.
