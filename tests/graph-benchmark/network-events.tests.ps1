@@ -126,6 +126,35 @@ Check 'separate protocol and direction groups' ($category.Activity.Count -eq 5 -
 $redacted = ConvertTo-Json -InputObject @($late,$ambiguous,$wrong,$mixed,$lost,$damaged,$unmatched,$conflict,$category) -Compress -Depth 6
 Check 'no raw event details' ($redacted -notmatch '1020[1-4]|40000|8098|2026-|synthetic|private|\.exe|\.example|RecordId|TimeUtc|DestPort|ParentPid|RootPath|Leak|%%1459')
 try { . (Join-Path $PSScriptRoot 'observe-network.ps1') -LibraryOnly } catch { Write-Host 'FAIL audit library unavailable'; exit 1 }
+$answer = '{"browserPid":10202,"browserExited":true,"dataDirRemoved":true,"inPrivate":true,"dataDir":"private"}'
+$finished = [Threading.Tasks.Task]::FromResult($answer)
+Check 'control confirmed' (@(Get-G6ControlIssues $finished $start 10201 $true).Count -eq 0)
+Check 'control short' ((Get-G6ControlIssues $finished $start 10201 $false) -ceq 'control-duration')
+$delayed = [pscustomobject]@{} | Add-Member ScriptMethod Wait { return $false } -PassThru
+Check 'control output timeout' ((Get-G6ControlIssues $delayed $start 10201 $true) -ceq 'control-output-wait')
+$faulted = [pscustomobject]@{} | Add-Member ScriptMethod Wait { throw 'private' } -PassThru
+Check 'control output failure' ((Get-G6ControlIssues $faulted $start 10201 $true) -ceq 'control-output-wait')
+foreach ($sample in @(
+  @{ Text='private'; Reason='control-json' }, @{ Text='[]'; Reason='control-json' }
+  @{ Text='{"error":"private"}'; Reason='control-error' }
+  @{ Text=$answer.Replace('10202','10203'); Reason='control-pid' }
+  @{ Text=$answer.Replace('10202','"10202"'); Reason='control-pid' }
+  @{ Text=$answer.Replace('true','false'); Reason='control-browserExited,control-dataDirRemoved,control-inPrivate' }
+)) {
+  $reply = [Threading.Tasks.Task]::FromResult($sample.Text)
+  Check 'control failure codes only' ((@(Get-G6ControlIssues $reply $start 10201 $true) -join ',') -ceq $sample.Reason)
+}
+$bounds = @{ StartUtc=$epoch; CloseUtc=$epoch.AddSeconds(30); ExitUtc=$epoch.AddSeconds(56)
+             RootPath=$program; RootPid=10201 }
+$failedReport = Get-G6Observation $mixed $bounds 30 $true $false
+Check 'late failure retains observation only' ($failedReport.ObservationOnly -and !$failedReport.ChecksComplete -and
+  $failedReport.Summary.Blocked -eq 1 -and $failedReport.Summary.Allowed -eq 2 -and
+  $failedReport.ExitMs -eq 56000 -and $failedReport.ApproximateClose -and
+  (ConvertTo-Json $failedReport -Depth 6) -notmatch 'private|RootPath|10201|browserPid|2026-')
+$cleanReport = Get-G6Observation $clean $bounds 30 $false $true
+Check 'completed checks still separate from approval' ($cleanReport.ObservationOnly -and $cleanReport.ChecksComplete -and
+  !$cleanReport.ApproximateClose -and $cleanReport.CloseMs -eq 30000)
+
 $auditHeader = 'Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting'
 $creation = '{0CCE922B-69AE-11D9-BED3-505054503030}'
 $termination = '{0CCE922C-69AE-11D9-BED3-505054503030}'

@@ -337,6 +337,8 @@ internal static class MiniWebView
         // раньше контроллера (контроллер не закрывается явно).
         var abrupt = Array.IndexOf(parts, "abrupt") > 0;
         var destroy = Array.IndexOf(parts, "destroy") > 0;
+        // +pump — оставить очередь сообщений окна активной после штатного Close.
+        var pump = Array.IndexOf(parts, "pump") > 0 && !abrupt && !destroy;
         // +dpi — процесс с учётом DPI по мониторам (PerMonitorV2), как окно tao/wry.
         var dpi = Array.IndexOf(parts, "dpi") > 0;
         if (dpi) Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
@@ -379,7 +381,18 @@ internal static class MiniWebView
                     options.AreBrowserExtensionsEnabled = false;
                 }
                 var env = await CoreWebView2Environment.CreateAsync(null, dataDir, options);
-                env.BrowserProcessExited += (_, _) => browserExited.Set();
+                var closeRequested = false;
+                var exit = pump ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+                if (pump)
+                {
+                    env.BrowserProcessExited += (_, e) => exit.TrySetResult(
+                        closeRequested && browserPid != 0 && e.BrowserProcessId == browserPid &&
+                        e.BrowserProcessExitKind == CoreWebView2BrowserProcessExitKind.Normal);
+                }
+                else
+                {
+                    env.BrowserProcessExited += (_, _) => browserExited.Set();
+                }
                 var controllerOptions = env.CreateCoreWebView2ControllerOptions();
                 controllerOptions.IsInPrivateModeEnabled = true;
                 var controller = await env.CreateCoreWebView2ControllerAsync(form.Handle, controllerOptions);
@@ -432,6 +445,34 @@ internal static class MiniWebView
                     core.NavigateToString("<!doctype html><title>t06</title><h1>t06 mini webview</h1>");
                 }
                 var timer = new System.Windows.Forms.Timer { Interval = seconds * 1000 };
+                if (pump)
+                {
+                    timer.Tick += async (_, _) =>
+                    {
+                        timer.Stop();
+                        try
+                        {
+                            closeRequested = true;
+                            controller.Close();
+                            if (await exit.Task.WaitAsync(TimeSpan.FromSeconds(20))) browserExited.Set();
+                        }
+                        catch (TimeoutException)
+                        {
+                            // Позднее событие уже не изменит результат ожидания.
+                        }
+                        catch (Exception)
+                        {
+                            info["error"] = "close";
+                        }
+                        finally
+                        {
+                            GC.KeepAlive(env);
+                            if (!form.IsDisposed) form.Close();
+                        }
+                    };
+                    timer.Start();
+                    return;
+                }
                 timer.Tick += (_, _) =>
                 {
                     timer.Stop();
@@ -459,7 +500,7 @@ internal static class MiniWebView
             }
         };
         Application.Run(form);
-        info["browserExited"] = browserExited.Wait(TimeSpan.FromSeconds(20));
+        info["browserExited"] = pump ? browserExited.IsSet : browserExited.Wait(TimeSpan.FromSeconds(20));
         for (var i = 0; i < 20 && Directory.Exists(dataDir); i++)
         {
             try { Directory.Delete(dataDir, true); }

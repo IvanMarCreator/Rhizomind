@@ -14,13 +14,13 @@ jobs:
   observe:
     if: >-
       github.repository == 'IvanMarCreator/Rhizomind' &&
-      github.event.before == '42d622662317cd3f7684a2ad864c6df2fc1bdf08'
+      github.event.before == 'b42e0a67759f57cd2f5ae84c2ce2331db20f7952'
     runs-on: windows-latest
     timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
-        mode: [control, graph]
+        mode: [control]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

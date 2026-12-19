@@ -327,20 +327,39 @@ function Test-G6Pulse($Events, $ChildId, $Creator, $Program, $Bookmark) {
 }
 
 # Контрольное окно возвращает 0 даже при ошибке. Его JSON наружу не передаём.
-function Test-G6Control($OutputText, $Events, $RootPid) {
+function Get-G6ControlIssues($Task, $Events, $RootPid, [bool]$DurationReached) {
+    if (!$DurationReached) { 'control-duration'; return }
     try {
-        $data = ConvertFrom-Json -InputObject $OutputText -AsHashtable -NoEnumerate -ErrorAction Stop
-        if ($data -isnot [Collections.IDictionary] -or $data.Contains('error') -or $data['browserPid'] -isnot [long]) {
-            return $false
-        }
-        foreach ($key in 'browserExited','dataDirRemoved','inPrivate') {
-            if ($data[$key] -isnot [bool] -or !$data[$key]) { return $false }
-        }
-        return @($Events | Where-Object {
+        if (!$Task.Wait(5000)) { 'control-output-wait'; return }
+        $text = $Task.Result
+    } catch { 'control-output-wait'; return }
+    try {
+        $data = ConvertFrom-Json -InputObject $text -AsHashtable -NoEnumerate -ErrorAction Stop
+    } catch { 'control-json'; return }
+    if ($data -isnot [Collections.IDictionary]) { 'control-json'; return }
+    if ($data.Contains('error')) { 'control-error'; return }
+    foreach ($key in 'browserExited','dataDirRemoved','inPrivate') {
+        if ($data[$key] -isnot [bool] -or !$data[$key]) { "control-$key" }
+    }
+    if ($data['browserPid'] -isnot [long] -or $data['browserPid'] -le 0 -or $data['browserPid'] -gt 4294967295 -or
+        @($Events | Where-Object {
             $_.Id -eq 4688 -and $_.ParentPid -eq $RootPid -and $_.Pid -eq $data['browserPid'] -and
             $_.Image -like '*\msedgewebview2.exe'
-        }).Count -eq 1
-    } catch { return $false }
+        }).Count -ne 1) { 'control-pid' }
+}
+
+# Отчёт о наблюдении не является решением о допуске. Даже если проверки
+# завершились успешно, зарегистрированная попытка связи означает отказ.
+function Get-G6Observation($Summary, $Bounds, [int]$Seconds, [bool]$Control, [bool]$ChecksComplete) {
+    return @{
+        ObservationOnly = $true; ChecksComplete = $ChecksComplete
+        Duration = $Seconds; ApproximateClose = $Control
+        CloseMs = if ($Bounds.CloseUtc -ne [datetime]::MaxValue) {
+            [long]($Bounds.CloseUtc - $Bounds.StartUtc).TotalMilliseconds
+        }
+        ExitMs = [long]($Bounds.ExitUtc - $Bounds.StartUtc).TotalMilliseconds
+        Summary = $Summary
+    }
 }
 
 # В /get /r числовая колонка необязательна. ConvertFrom-Csv даёт $null
@@ -517,7 +536,7 @@ function Invoke-G6Sample([int]$Seconds) {
     $script:stage = 'block'
     Assert-G6Block
     $control = $Mode -eq 'control'
-    $arguments = if ($control) { 'webview','rhizomind-flags+lang',[string]$Seconds }
+    $arguments = if ($control) { 'webview','rhizomind-flags+lang+pump',[string]$Seconds }
     $events = [Collections.Generic.List[object]]::new()
     $cursor = Get-G6Bookmark
     $start = [datetime]::UtcNow
@@ -572,7 +591,17 @@ function Invoke-G6Sample([int]$Seconds) {
                 $summary = Get-NetworkSummary -Events $events.ToArray() -EndUtc ([datetime]::UtcNow) @bounds
                 if ($summary.Allowed -or $summary.Issues.Count -or $summary.Processes -gt $summary.WebViews + 1) {
                     $script:stage = 'unverified-isolation'
-                    Write-Host (ConvertTo-Json -InputObject $summary -Compress -Depth 5)
+                    $report = $summary
+                    # Ранний выход может быть виден по 4689 ещё до конца хвоста.
+                    if ($control -and $app.HasExited -and $app.ExitTime.ToUniversalTime() -lt $bounds.CloseUtc) {
+                        $bounds.ExitUtc = $app.ExitTime.ToUniversalTime()
+                        $report = Get-G6Observation $summary $bounds $Seconds $true $false
+                        if (!$summary.Allowed -and $summary.Processes -le $summary.WebViews + 1 -and
+                            $summary.Issues.Count -eq 1 -and $summary.Issues -contains 'premature-exit') {
+                            $script:stage = 'control-duration'
+                        }
+                    }
+                    Write-Host (ConvertTo-Json -InputObject $report -Compress -Depth 6)
                     throw 'isolation'
                 }
             }
@@ -593,21 +622,25 @@ function Invoke-G6Sample([int]$Seconds) {
                 if (!$requested) { throw 'close' }
             }
         }
-        $script:stage = 'incomplete'
-        if (!$summary.Complete -or $null -eq $ready -or (!$control -and !$requested) -or $app.ExitCode -ne 0) { throw 'exit' }
-        if ($control) {
-            $script:stage = 'control-result'
-            if ($bounds.ExitUtc -lt $start.AddSeconds($Seconds) -or !$child.Result.Wait(5000) -or
-                !(Test-G6Control $child.Result.Result $events $app.Id)) { throw 'probe' }
+        $checked = $false
+        try {
+            $script:stage = 'incomplete'
+            if (!$summary.Complete -or $null -eq $ready -or (!$control -and !$requested) -or $app.ExitCode -ne 0) { throw 'exit' }
+            if ($control) {
+                $script:stage = 'control-result'
+                $issues = @(Get-G6ControlIssues $child.Result $events $app.Id ($bounds.ExitUtc -ge $bounds.CloseUtc))
+                if ($issues.Count) {
+                    $script:stage = $issues -join ','
+                    throw 'probe'
+                }
+            }
+            $script:stage = 'block'
+            Assert-G6Block
+            $checked = $true
+        } finally {
+            $report = Get-G6Observation $summary $bounds $Seconds $control $checked
+            Write-Host (ConvertTo-Json -Compress -Depth 6 -InputObject $report)
         }
-        $script:stage = 'block'
-        Assert-G6Block
-        Write-Host (ConvertTo-Json -Compress -Depth 6 -InputObject @{
-            Duration = $Seconds; ApproximateClose = $control
-            CloseMs = [long]($bounds.CloseUtc - $start).TotalMilliseconds
-            ExitMs = [long]($bounds.ExitUtc - $start).TotalMilliseconds
-            Summary = $summary
-        })
         return $summary.Blocked
     } finally {
         # Только своё окно. При отказе защиты отменяем остальные запуски.
