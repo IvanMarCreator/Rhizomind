@@ -16,7 +16,7 @@ name: perf-core
 
 on:
   push:
-    branches: ["**"]
+    branches: ["**", "!codex/graph-04-webview-lab"]
   workflow_dispatch:
 
 permissions:
