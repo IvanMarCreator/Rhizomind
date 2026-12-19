@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, type ExecFileSyncOptions } from 'node:child_process';
 
 export interface ProcessInfo {
   ProcessId: number;
@@ -8,7 +8,9 @@ export interface ProcessInfo {
   Created: string | null;
 }
 
-export function processes(): ProcessInfo[] {
+export type RunCommand = (command: string, args: string[], options: ExecFileSyncOptions) => string | Buffer;
+
+export function processes(run: RunCommand = execFileSync): ProcessInfo[] {
   // Windows PowerShell сериализует DateTime в JSON с точностью до миллисекунд.
   // Передаём полное время создания из CIM десятичной строкой (FILETIME).
   const query = [
@@ -16,10 +18,10 @@ export function processes(): ProcessInfo[] {
     'Select-Object ProcessId,ParentProcessId,Name,CommandLine,@{Name="Created";Expression={if ($null -ne $_.CreationDate) { $_.CreationDate.ToFileTimeUtc().ToString([Globalization.CultureInfo]::InvariantCulture) }}}',
     'ConvertTo-Json -Compress',
   ].join(' | ');
-  const out = execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', query], {
+  const out = run('powershell', ['-NoProfile', '-NonInteractive', '-Command', query], {
     encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
   });
-  return JSON.parse(out) as ProcessInfo[];
+  return JSON.parse(out.toString()) as ProcessInfo[];
 }
 
 function created(p: ProcessInfo): bigint {

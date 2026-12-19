@@ -10,10 +10,43 @@ import { getSystemErrorMap } from 'node:util';
 import { expect, test } from 'vitest';
 import { WEBDRIVER_BUILD_MARKER } from '../../tools/package-portable/build-kind.ts';
 import { assertGraphBinary, assertResources, resources, unpackCheckedGraph } from '../../tools/graph-benchmark/package.ts';
-import { descendants, processes, sameInstance, type ProcessInfo } from '../../tools/traces/processes.ts';
+import { descendants, processes as listProcesses, sameInstance, type ProcessInfo, type RunCommand } from '../../tools/traces/processes.ts';
 import { checkRegistryChanges, diffRegistry, parseRegExport, type RegExport } from '../../tools/traces/registry.ts';
 
 const workDir = path.resolve(import.meta.dirname, '../../scratchpad/graph04-tools');
+
+function graphDiagnostics(execute: RunCommand = execFileSync, env = process.env) {
+  // На Windows запуск консоли PowerShell менял Recent во время проверки.
+  // Окно самого стенда запускается отдельно через spawn.
+  const run: RunCommand = (file, args, options) => execute(file, args, { ...options, windowsHide: true });
+  return {
+    processes: () => listProcesses(run),
+    exportRegistry: (file: string) => run('reg.exe', ['export', 'HKCU', file, '/y'], { stdio: 'ignore' }),
+    // Не закрывать чужое окно при повторном использовании PID.
+    requestClose: (pid: number, exe: string) => run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      '$p = Get-Process -Id ' + pid + ' -ErrorAction Stop; ' +
+      'if ($p.Path -ne $env:RHIZOMIND_TRACE_EXE -or -not $p.CloseMainWindow()) { exit 1 }'],
+    { env: { ...env, RHIZOMIND_TRACE_EXE: exe }, stdio: 'ignore', timeout: 10_000 }),
+  };
+}
+
+const { processes, exportRegistry, requestClose } = graphDiagnostics();
+
+test('graphTrace скрывает консоли только диагностических команд графа', () => {
+  const calls: [string, boolean | undefined][] = [];
+  const run: RunCommand = (command, _args, options) => {
+    calls.push([command, options.windowsHide]);
+    return '[]';
+  };
+  const tools = graphDiagnostics(run, {});
+  expect(tools.processes()).toEqual([]);
+  tools.exportRegistry('synthetic.reg');
+  tools.requestClose(42, 'synthetic.exe');
+  listProcesses(run);
+  expect(calls).toEqual([
+    ['powershell', true], ['reg.exe', true], ['powershell.exe', true], ['powershell', undefined],
+  ]);
+});
 
 test('graphTrace не разрешает запись списка хранилищ, профиля и посторонних файлов кэша', () => {
   const known = (name: string, removed = false) => accounted(workDir, path.join(workDir, name), !removed, removed);
@@ -476,7 +509,7 @@ async function waitForBrowser(pid: number, known: ProcessInfo[], exit: Promise<n
 function registry(dir: string) {
   const file = path.join(dir, 'snapshot.reg');
   try {
-    execFileSync('reg.exe', ['export', 'HKCU', file, '/y'], { stdio: 'ignore' });
+    exportRegistry(file);
     return parseRegExport(readFileSync(file).toString('utf16le'));
   } finally {
     rmSync(file, { force: true });
@@ -526,15 +559,11 @@ test.skipIf(process.platform !== 'win32')('автономный EXE — след
       live.add(pid);
       const known: ProcessInfo[] = [];
       let closing = false;
-      async function closeWindow() {
+      const closeWindow = async () => {
         closing = true;
-        // Не закрывать чужое окно при повторном использовании PID.
-        execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-          '$p = Get-Process -Id ' + pid + ' -ErrorAction Stop; ' +
-          'if ($p.Path -ne $env:RHIZOMIND_TRACE_EXE -or -not $p.CloseMainWindow()) { exit 1 }'],
-        { env: { ...process.env, RHIZOMIND_TRACE_EXE: exe }, stdio: 'ignore', timeout: 10_000 });
+        requestClose(pid, exe);
         expect(await Promise.race([exit, pause(40_000, 'timeout', { ref: false })])).toBe(0);
-      }
+      };
       try {
         const browser = await waitForBrowser(pid, known, exit);
         const data = readdirSync(temp, { withFileTypes: true }).filter((entry) =>
