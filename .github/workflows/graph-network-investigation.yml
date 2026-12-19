@@ -14,7 +14,7 @@ jobs:
   observe:
     if: >-
       github.repository == 'IvanMarCreator/Rhizomind' &&
-      github.event.before == '7a5fbc8047d0f147fec3f707e97b489d31f73fb9'
+      github.event.before == '52d1264ef22c0b7682c286aa5048852a71f7fb9e'
     runs-on: windows-latest
     timeout-minutes: 65
     strategy:
@@ -130,10 +130,12 @@ jobs:
               $stage = "audit-read-$id"
               $data = @(auditpol.exe /get "/subcategory:$guid" /r | ConvertFrom-Csv)
               if ($LASTEXITCODE -or $data.Count -ne 1) { throw }
-              $values = @($data[0].PSObject.Properties.Value)
+              $stage = "audit-fields-$id"
+              if (!$data[0].'Subcategory GUID' -or !$data[0].'Inclusion Setting') { throw }
+              $stage = "audit-guid-$id"
+              if ($data[0].'Subcategory GUID' -ne $guid) { throw }
               $stage = "audit-confirm-$id"
-              if ($values -notcontains $guid -or $values[-1] -notin '1','3' -or
-                  ($id -eq '9226' -and $values[-1] -ne '3')) { throw }
+              if (!(Test-G6AuditPolicy $data[0] $guid ($id -eq '9226'))) { throw }
             }
             $stage = 'observe'
             $env:RHIZOMIND_BLOCKED_PROGRAMS = ConvertTo-Json -InputObject $programs -Compress

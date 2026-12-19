@@ -140,6 +140,25 @@ function Test-G6Control($OutputText, $Events, $RootPid) {
     } catch { return $false }
 }
 
+# В /get /r числовая колонка необязательна. ConvertFrom-Csv даёт $null
+# для пустой последней ячейки, но сама колонка исключений обязательна.
+function Test-G6AuditPolicy($Row, [string]$Guid, [bool]$NeedFailure) {
+    if ($null -eq $Row -or $Guid -notmatch '\A\{0CCE922[BC6]-69AE-11D9-BED3-505054503030\}\z') { return $false }
+    $fields = $Row.PSObject.Properties
+    $target = $fields['Policy Target']
+    $id = $fields['Subcategory GUID']
+    $include = $fields['Inclusion Setting']
+    $exclude = $fields['Exclusion Setting']
+    $number = $fields['Setting Value']
+    if (!$target -or !'System'.Equals($target.Value) -or
+        !$id -or !$Guid.Equals($id.Value, [StringComparison]::OrdinalIgnoreCase) -or
+        !$include -or !$exclude -or ![string]::IsNullOrEmpty($exclude.Value)) { return $false }
+    if ($include.Value -ceq 'Success and Failure') { $expected = '3' }
+    elseif ($include.Value -ceq 'Success' -and !$NeedFailure -and $Guid -notlike '{0CCE9226-*') { $expected = '1' }
+    else { return $false }
+    return !$number -or [string]::IsNullOrEmpty($number.Value) -or $expected.Equals([string]$number.Value)
+}
+
 if ($LibraryOnly) { return }
 if ($Mode -cnotin 'graph','control' -or !(Test-G6CurrentContext)) {
     Write-Output 'G6: refused'

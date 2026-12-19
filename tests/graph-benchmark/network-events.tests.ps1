@@ -125,4 +125,48 @@ Check 'separate protocol and direction groups' ($category.Activity.Count -eq 5 -
   $category.Activity[4].Direction -eq 'unknown' -and $category.Activity[4].Protocol -eq 'other')
 $redacted = ConvertTo-Json -InputObject @($late,$ambiguous,$wrong,$mixed,$lost,$damaged,$unmatched,$conflict,$category) -Compress -Depth 6
 Check 'no raw event details' ($redacted -notmatch '1020[1-4]|40000|8098|2026-|synthetic|private|\.exe|\.example|RecordId|TimeUtc|DestPort|ParentPid|RootPath|Leak|%%1459')
+try { . (Join-Path $PSScriptRoot 'observe-network.ps1') -LibraryOnly } catch { Write-Host 'FAIL audit library unavailable'; exit 1 }
+$auditHeader = 'Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting'
+$creation = '{0CCE922B-69AE-11D9-BED3-505054503030}'
+$termination = '{0CCE922C-69AE-11D9-BED3-505054503030}'
+$connection = '{0CCE9226-69AE-11D9-BED3-505054503030}'
+$row = @($auditHeader, "synthetic,System,Process Creation,$creation,Success,") | ConvertFrom-Csv
+Check 'audit trailing empty exclusion' (Test-G6AuditPolicy $row $creation $false)
+Check 'audit wrong subcategory' (!(Test-G6AuditPolicy $row $termination $false))
+Check 'audit explicit failure required' (!(Test-G6AuditPolicy $row $creation $true))
+$row.'Policy Target' = 'User'
+Check 'audit user policy' (!(Test-G6AuditPolicy $row $creation $false))
+$row.PSObject.Properties.Remove('Policy Target')
+Check 'audit missing policy target' (!(Test-G6AuditPolicy $row $creation $false))
+$row = @($auditHeader, "synthetic,System,Connection,$connection,Success and Failure,") | ConvertFrom-Csv
+Check 'audit connection without numeric setting' (Test-G6AuditPolicy $row $connection $true)
+$row.'Inclusion Setting' = 'Success'
+Check 'audit connection cannot omit failure' (!(Test-G6AuditPolicy $row $connection $false))
+$row = @("$auditHeader,Setting Value", "synthetic,System,Process Termination,$termination,Success,,1") | ConvertFrom-Csv
+Check 'audit numeric success' (Test-G6AuditPolicy $row $termination $false)
+$row.'Inclusion Setting' = 'Success and Failure'
+Check 'audit inconsistent numeric success' (!(Test-G6AuditPolicy $row $termination $false))
+$row.'Setting Value' = '3'
+Check 'audit both with numeric setting' (Test-G6AuditPolicy $row $termination $false)
+$row.'Setting Value' = ''
+Check 'audit optional empty number' (Test-G6AuditPolicy $row $termination $false)
+foreach ($invalidSetting in 'Failure','No Auditing','Unknown','') {
+  $row.'Inclusion Setting' = $invalidSetting
+  Check 'audit missing or unknown inclusion' (!(Test-G6AuditPolicy $row $termination $false))
+}
+$row.'Inclusion Setting' = 'Success'
+foreach ($invalidValue in '3','0','1x',' ') {
+  $row.'Setting Value' = $invalidValue
+  Check 'audit invalid numeric value' (!(Test-G6AuditPolicy $row $termination $false))
+}
+$row.'Setting Value' = '1'
+foreach ($invalidGuid in '', '922B', '{0CCE922A-69AE-11D9-BED3-505054503030}') {
+  $row.'Subcategory GUID' = $invalidGuid
+  Check 'audit invalid or unrelated identifier' (!(Test-G6AuditPolicy $row $invalidGuid $false))
+}
+$row.'Subcategory GUID' = $termination
+$row.'Exclusion Setting' = 'Success'
+Check 'audit exclusion' (!(Test-G6AuditPolicy $row $termination $false))
+$row.PSObject.Properties.Remove('Exclusion Setting')
+Check 'audit missing exclusion column' (!(Test-G6AuditPolicy $row $termination $false))
 if ($script:failed) { exit 1 }
