@@ -14,7 +14,7 @@ jobs:
   observe:
     if: >-
       github.repository == 'IvanMarCreator/Rhizomind' &&
-      github.event.before == '4f93ace61d916d3de5c0f83310c55c630d6ad82c'
+      github.event.before == '42d622662317cd3f7684a2ad864c6df2fc1bdf08'
     runs-on: windows-latest
     timeout-minutes: 65
     strategy:

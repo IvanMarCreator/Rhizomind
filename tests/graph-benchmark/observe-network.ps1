@@ -106,6 +106,18 @@ function Test-G6ActiveClaim($Claim, $Current) {
     return $true
 }
 
+# Для допускаемых пустых полей обычное чтение через точку небезопасно:
+# PowerShell может вернуть $null и при ошибке доступа к свойству.
+function Read-G6NullableProperty($Object, [string]$Name) {
+    if ($Object -is [Collections.IDictionary]) {
+        if (!$Object.Contains($Name)) { throw 'missing' }
+        return ,$Object[$Name]
+    }
+    $member = $Object.PSObject.Properties[$Name]
+    if ($null -eq $member) { throw 'missing' }
+    return ,$member.GetType().GetProperty('Value').GetValue($member)
+}
+
 function Test-G6Profiles($Profiles, [ref]$Field) {
     $issues = [Collections.Generic.List[string]]::new()
     if ($Profiles.Count -ne 3) { $issues.Add('profile-count') }
@@ -117,7 +129,7 @@ function Test-G6Profiles($Profiles, [ref]$Field) {
         if (!$on) { $issues.Add('profile-enabled') }
         if (!$local) { $issues.Add('profile-local-rules') }
         try {
-            $excluded = $match[0].DisabledInterfaceAliases
+            $excluded = Read-G6NullableProperty $match[0] 'DisabledInterfaceAliases'
             if ([string]$excluded -ceq 'NotConfigured') { $issues.Add('profile-disabled-interfaces-not-configured') }
             elseif ($null -ne $excluded -and @($excluded).Count) { $issues.Add('profile-disabled-interfaces-other') }
         } catch { $issues.Add('profile-disabled-interfaces-missing') }
@@ -179,6 +191,42 @@ function Get-G6AdapterShape($Value) {
     return $shape
 }
 
+# Описание из адаптера PowerShell не доказывает применение. Допускаем
+# только непустые неизвестные подписи при полном подтверждении CIM и COM.
+function Test-G6Description($Value, [string]$Original) {
+    if ($Value -isnot [string] -and ($Value -isnot [array] -or $Value.Rank -ne 1)) { return $false }
+    $items = @($Value)
+    if ($items.Count -ne 1 + [int]($Original -eq '1-5')) { return $false }
+    $statuses = 'Invalid','Full','InactiveProfile','NotApplicable','FullyEnforced','Unknown','Disabled',
+        'NotEnforced','NotApplied','NotFull','WFOffInProfile','MismatchedPlatform',
+        'FirewallOffInProfile','CategoryOff','DisabledObject','LocalAddressResolutionEmpty',
+        'RemoteAddressResolutionEmpty','LocalPortResolutionEmpty','RemotePortResolutionEmpty',
+        'InterfaceResolutionEmpty','ApplicationResolutionEmpty','RemoteMachineEmpty','RemoteUserEmpty',
+        'LocalGlobalOpenPortsDisallowed','LocalAuthorizedApplicationsDisallowed','LocalFirewallRulesDisallowed',
+        'LocalConsecRulesDisallowed','NotTargetPlatform','OptimizedOut','LocalUserEmpty','TransportMachinesEmpty',
+        'TunnelMachinesEmpty','TupleResolutionEmpty','Duplicate'
+    foreach ($item in $items) {
+        if ($item -isnot [string] -or $item -notmatch '\p{L}' -or $item -match '^\s*[-+]?[0-9]' -or
+            $item -match '\b(?:disabled|not\s+(?:enforced|applied|applicable)|optimized\s*out)\b') { return $false }
+        $key = $item -replace '[\s_-]','' -replace '^FWENFORCEMENTSTATE','' -replace '\([0-9]+\)$',''
+        if ($key -in $statuses) { return $false }
+    }
+    return $items.Count -eq 1 -or $items[0].Trim() -ne $items[1].Trim()
+}
+
+# Диспетчер COM может скрыть ошибку чтения свойства за пустым значением.
+# При ошибке InvokeMember ключ не попадёт в снимок, что запрещает запуск.
+function Read-G6ComRule($Item) {
+    $snapshot = @{}
+    foreach ($key in 'Name','ApplicationName','Enabled','Action','Direction','Profiles','Protocol','LocalAppPackageId') {
+        try {
+            $value = $Item.GetType().InvokeMember($key, [Reflection.BindingFlags]::GetProperty, $null, $Item, $null)
+            $snapshot[$key] = $value
+        } catch { continue }
+    }
+    return $snapshot
+}
+
 function Test-G6Rule($Rule, $Filters, [int]$Index, [string]$Program, [ref]$Field,
                      [string]$Scope = 'Any', [int]$ActiveCount = 0) {
     $issues = [Collections.Generic.List[string]]::new()
@@ -196,14 +244,27 @@ function Test-G6Rule($Rule, $Filters, [int]$Index, [string]$Program, [ref]$Field
     catch { $value = $null; $adapter = 'unknown' }
     try { $original = Get-G6EnforcementCode $Rule.CimInstanceProperties['EnforcementStatus'].Value -Raw }
     catch { $original = 'unknown' }
-    $mixed = $Scope -ceq 'Any' -and $ActiveCount -in 1,2 -and $adapter -eq '1-5'
-    if ($adapter -ne $original -or ($adapter -ne '1' -and !$mixed)) {
+    $mixed = $Scope -ceq 'Any' -and $ActiveCount -in 1,2 -and $original -eq '1-5'
+    if (($original -ne '1' -and !$mixed) -or ($adapter -ne $original -and !(Test-G6Description $value $original))) {
         $issues.Add("rule-EnforcementStatus-PS-$adapter")
         $issues.Add("rule-EnforcementStatus-CIM-$original")
         $issues.Add("rule-EnforcementStatus-PS-type-$(Get-G6AdapterShape $value)")
     }
+    $com = $Filters['ComRule']
+    $mask = @{ Any=0x7fffffff; Domain=1; Private=2; Public=4 }[$Scope]
+    $requiredCom = @{ Name=$ruleName; ApplicationName=$Program; Enabled=$true; Action=0
+                      Direction=2; Profiles=$mask; Protocol=256; LocalAppPackageId=$null }
+    foreach ($key in $requiredCom.Keys) {
+        if ($com -isnot [Collections.IDictionary] -or !$com.Contains($key)) {
+            $issues.Add("com-$key-unreadable")
+        } elseif ($key -eq 'LocalAppPackageId') {
+            if ($null -ne $com[$key] -and !''.Equals($com[$key])) { $issues.Add('com-LocalAppPackageId-restricted') }
+        } elseif ($key -eq 'Profiles' -and $Scope -eq 'Any' -and (7).Equals($com[$key])) {
+            $issues.Add('com-Profiles-current-only')
+        } elseif (!$requiredCom[$key].Equals($com[$key])) { $issues.Add("com-$key") }
+    }
     $expected = @{
-        Application = @{ Program = $Program; Package = 'Any' }
+        Application = @{ Program = $Program }
         Port = @{ Protocol = 'Any'; LocalPort = 'Any'; RemotePort = 'Any' }
         Address = @{ LocalAddress = 'Any'; RemoteAddress = 'Any' }
         Interface = @{ InterfaceAlias = 'Any' }; InterfaceType = @{ InterfaceType = 'Any' }
@@ -215,6 +276,19 @@ function Test-G6Rule($Rule, $Filters, [int]$Index, [string]$Program, [ref]$Field
         if ($null -eq $Filters[$name] -or @($Filters[$name]).Count -ne 1) {
             $issues.Add("filter-$name")
             continue
+        }
+        if ($name -eq 'Application') {
+            try {
+                $package = $Filters[$name].CimInstanceProperties['Package']
+                $sid = Read-G6NullableProperty $package 'Value'
+                if ($null -ne $sid -and !''.Equals($sid)) { $issues.Add('filter-Application-Package-restricted') }
+            } catch { $issues.Add('filter-Application-Package-unreadable') }
+            try {
+                $display = Read-G6NullableProperty $Filters[$name] 'Package'
+                if ($null -ne $display -and !''.Equals($display) -and !'Any'.Equals($display)) {
+                    $issues.Add('filter-Application-Package-display')
+                }
+            } catch { $issues.Add('filter-Application-Package-display-unreadable') }
         }
         foreach ($key in $expected[$name].Keys) {
             try { $ok = [string]$Filters[$name].$key -eq $expected[$name][$key] } catch { $ok = $false }
@@ -326,20 +400,26 @@ function Assert-G6Block([switch]$Retry) {
     $profileFields = $null
     $profilesOk = Test-G6Profiles $profiles ([ref]$profileFields)
     if (!$profilesOk) { $reasons.AddRange($profileFields) }
+    $script:stage = 'com-policy'
+    $policy = New-Object -ComObject HNetCfg.FwPolicy2 -ErrorAction Stop
     for ($i = 0; $i -lt $programs.Count; $i++) {
         # Any остаётся даже при смене профиля. На каждом действующем
         # профиле требуем также своё правило с единственным статусом Full.
         foreach ($scope in @('Any') + $active) {
             $script:stage = 'rule'
+            $kind = if ($scope -ceq 'Any') { 'any' } else { 'active' }
             $ruleName = "rhizomind-g6-$i"
             if ($scope -cne 'Any') { $ruleName += "-$scope" }
             try { $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $ruleName }
             catch { $rule = $null }
             if ($null -eq $rule -or @($rule).Count -ne 1) {
-                $reasons.Add('rule')
+                $reasons.Add("$kind-rule")
                 continue
             }
             $filters = @{}
+            $script:stage = 'com-rule'
+            try { $filters.ComRule = Read-G6ComRule ($policy.Rules.Item($ruleName)) }
+            catch { $filters.ComRule = $null }
             foreach ($name in 'Application','Port','Address','Interface','InterfaceType','Service','Security') {
                 $script:stage = "filter-$name"
                 try { $filters[$name] = $rule | & "Get-NetFirewall$($name)Filter" }
@@ -348,7 +428,7 @@ function Assert-G6Block([switch]$Retry) {
             $script:stage = 'filters'
             $fields = $null
             if (!(Test-G6Rule $rule $filters $i $programs[$i] ([ref]$fields) $scope $active.Count)) {
-                $reasons.AddRange($fields)
+                foreach ($code in $fields) { $reasons.Add("$kind-$code") }
             }
         }
     }

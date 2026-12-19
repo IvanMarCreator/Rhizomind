@@ -177,8 +177,12 @@ $rule = [pscustomobject]@{
   Profile = 'Any'; PrimaryStatus = 'OK'; EnforcementStatus = 'Full'
   CimInstanceProperties = @{ EnforcementStatus = @{ Value = [uint16[]]@(1) } }
 }
+$com = @{ Name = $rule.Name; ApplicationName = $program; Enabled = $true; Action = 0
+          Direction = 2; Profiles = 0x7fffffff; Protocol = 256; LocalAppPackageId = $null }
 $filters = @{
-  Application = @{ Program = $program; Package = 'Any' }
+  ComRule = $com
+  Application = @{ Program = $program; Package = 'Any'
+                   CimInstanceProperties = @{ Package = [pscustomobject]@{ Value = $null } } }
   Port = @{ Protocol = 'Any'; LocalPort = 'Any'; RemotePort = 'Any' }
   Address = @{ LocalAddress = 'Any'; RemoteAddress = 'Any' }
   Interface = @{ InterfaceAlias = 'Any' }; InterfaceType = @{ InterfaceType = 'Any' }
@@ -188,6 +192,68 @@ $filters = @{
 }
 $codes = $null
 Check 'rule full with original status' (Test-G6Rule $rule $filters 0 $program ([ref]$codes))
+foreach ($key in $com.Keys) {
+  $filters.ComRule = $com.Clone()
+  $filters.ComRule.Remove($key)
+  Check 'unreadable COM property' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+    $codes -contains "com-$key-unreadable")
+  $filters.ComRule[$key] = 'private'
+  Check 'wrong COM property' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+    ($codes -join ',') -notmatch 'private')
+}
+$filters.ComRule = $com.Clone()
+$filters.ComRule.Profiles = 7
+Check 'all current profiles is not Any' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+  $codes -contains 'com-Profiles-current-only')
+$filters.ComRule = $com
+$filters.Application.Package = $null
+Check 'no package restriction' (Test-G6Rule $rule $filters 0 $program ([ref]$codes))
+$filters.Application.CimInstanceProperties.Package.Value = 'private'
+Check 'raw package restricted' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+  $codes -contains 'filter-Application-Package-restricted')
+$filters.Application.CimInstanceProperties.Remove('Package')
+Check 'raw package missing' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+  $codes -contains 'filter-Application-Package-unreadable')
+$filters.Application.CimInstanceProperties.Package = [pscustomobject]@{} |
+  Add-Member -MemberType ScriptProperty -Name Value -Value { throw 'private' } -PassThru
+Check 'package read failure is not an empty SID' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+  $codes -contains 'filter-Application-Package-unreadable')
+$filters.Application.CimInstanceProperties.Package = [pscustomobject]@{ Value = '' }
+$com.LocalAppPackageId = ''
+Check 'empty package strings' (Test-G6Rule $rule $filters 0 $program ([ref]$codes))
+$savedApp = $filters.Application
+$app = $savedApp.Clone()
+$app.Remove('Package')
+$filters.Application = [pscustomobject]$app |
+  Add-Member -MemberType ScriptProperty -Name Package -Value { throw 'private' } -PassThru
+Check 'package display read failure is not an empty SID' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+  $codes -contains 'filter-Application-Package-display-unreadable')
+$filters.Application = $app
+Check 'missing display package is not empty' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+  $codes -contains 'filter-Application-Package-display-unreadable')
+$filters.Application = $savedApp
+$filters.Application.Package = 'private'
+Check 'package display contradicts raw' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)))
+$filters.Application.Package = 'Any'
+$rule.EnforcementStatus = 'Строка системного описания'
+Check 'localized text with independent checks' (Test-G6Rule $rule $filters 0 $program ([ref]$codes))
+$com.LocalAppPackageId = 'private'
+Check 'localized text cannot hide COM restriction' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+  $codes -contains 'com-LocalAppPackageId-restricted')
+$com.LocalAppPackageId = $null
+foreach ($contradiction in '','  ','NotApplicable','DisabledObject','OptimizedOut','InactiveProfile','0','19',
+    'FW_ENFORCEMENT_STATE_DISABLED_OBJECT','FW_ENFORCEMENT_STATE_WF_OFF_IN_PROFILE','Not enforced',
+    'InactiveProfile (5)','Rule is disabled') {
+  $rule.EnforcementStatus = $contradiction
+  Check 'known disagreement or missing display' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)))
+}
+$rule.EnforcementStatus = @('Первое описание','Второе описание')
+Check 'localized count contradicts raw' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) Any 1))
+$rule.CimInstanceProperties.EnforcementStatus.Value = [uint16[]]@(5,1)
+Check 'localized text pair with independent checks' (Test-G6Rule $rule $filters 0 $program ([ref]$codes) Any 1)
+$rule.CimInstanceProperties.EnforcementStatus.Value = [uint16[]]@(5,19)
+Check 'localized pair cannot hide incomplete enforcement' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) Any 1))
+$rule.CimInstanceProperties.EnforcementStatus.Value = [uint16[]]@(1)
 $rule.EnforcementStatus = [uint16[]]@(1)
 Check 'rule numeric adapter' (Test-G6Rule $rule $filters 0 $program ([ref]$codes))
 $rule.EnforcementStatus = @('InactiveProfile','Full')
@@ -213,23 +279,28 @@ foreach ($badPair in @(@(1),@(5),@(1,5,5),@(1,19),@(1,1),@(5,5),@(1,'InactivePro
 foreach ($scope in 'Domain','Private','Public') {
   $rule.Profile = $scope
   $rule.Name = "rhizomind-g6-0-$scope"
+  $com.Name = $rule.Name
+  $com.Profiles = @{ Domain = 1; Private = 2; Public = 4 }[$scope]
   $rule.EnforcementStatus = @('InactiveProfile','Full')
   $rule.CimInstanceProperties.EnforcementStatus.Value = [uint16[]]@(5,1)
   Check 'active scoped rule forbids inactive' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) $scope 1))
   $rule.EnforcementStatus = 'Full'
   $rule.CimInstanceProperties.EnforcementStatus.Value = [uint16[]]@(1)
   Check 'scoped extra block full' (Test-G6Rule $rule $filters 0 $program ([ref]$codes) $scope 1)
+  $com.Profiles = 0x7fffffff
+  Check 'COM scope cannot be substituted' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) $scope 1))
   $rule.Name = 'rhizomind-g6-0'
   Check 'scoped block wrong name' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) $scope 1))
 }
 $rule.Profile = 'Any'
+$com.Name = $rule.Name
 foreach ($bad in @(
   @{ Value = $null; Code = 'empty' }, @{ Value = @(); Code = 'empty' }
   @{ Value = @(1,1); Code = 'multiple' }, @{ Value = @(1,19); Code = 'multiple' }
   @{ Value = 0; Code = '0' }, @{ Value = [uint16[]]@(19); Code = '19' }
   @{ Value = 23; Code = '23' }, @{ Value = 24; Code = 'unknown' }
   @{ Value = 'NotApplicable'; Code = 'unknown' }, @{ Value = '1'; Code = 'unknown' }
-  @{ Value = $true; Code = 'unknown' }, @{ Value = 'private'; Code = 'unknown' }
+  @{ Value = $true; Code = 'unknown' }, @{ Value = 'DisabledObject'; Code = 'unknown' }
 )) {
   $rule.EnforcementStatus = $bad.Value
   $rule.CimInstanceProperties.EnforcementStatus.Value = [uint16[]]@(1)
@@ -279,6 +350,10 @@ $profiles = @(foreach ($name in 'Domain','Private','Public') {
   [pscustomobject]@{ Name=$name; Enabled='True'; AllowLocalFirewallRules='NotConfigured'; DisabledInterfaceAliases=@() }
 })
 Check 'three enabled profiles' (Test-G6Profiles $profiles)
+$unreadable = [pscustomobject]@{ Name='Domain'; Enabled='True'; AllowLocalFirewallRules='True' } |
+  Add-Member -MemberType ScriptProperty -Name DisabledInterfaceAliases -Value { throw 'private' } -PassThru
+Check 'unreadable exclusions are not an empty list' (!(Test-G6Profiles @($unreadable,$profiles[1],$profiles[2]) ([ref]$codes)) -and
+  $codes -contains 'profile-disabled-interfaces-missing')
 $profiles[2].DisabledInterfaceAliases = @('private')
 Check 'excluded interface' (!(Test-G6Profiles $profiles ([ref]$codes)) -and
   ($codes -join ',') -ceq 'profile-disabled-interfaces-other')
