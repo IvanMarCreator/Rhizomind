@@ -14,7 +14,7 @@ jobs:
   observe:
     if: >-
       github.repository == 'IvanMarCreator/Rhizomind' &&
-      github.event.before == '092cae2bbdf96bbce01e723f6611224183b8e140'
+      github.event.before == '7a5fbc8047d0f147fec3f707e97b489d31f73fb9'
     runs-on: windows-latest
     timeout-minutes: 65
     strategy:
@@ -84,21 +84,31 @@ jobs:
             }
             $stage = 'runtime-environment'
             if (Get-ChildItem Env:WEBVIEW2_*) { throw }
-            $stage = 'runtime-paths'
+            $stage = 'runtime-library'
+            . ./tests/graph-benchmark/observe-network.ps1 -LibraryOnly
             $baseDirs = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)
             foreach ($base in $baseDirs) {
-              $root = Join-Path $base 'Microsoft\EdgeWebView\Application'
-              if (!(Test-Path -LiteralPath $root)) { continue }
-              foreach ($version in (Get-ChildItem -LiteralPath $root -Directory)) {
-                $image = Join-Path $version.FullName 'msedgewebview2.exe'
-                if (Test-Path -LiteralPath $image -PathType Leaf) {
-                  if ($version.Name -notmatch '^\d+\.\d+\.\d+\.\d+$' -or $version.LinkType -or
-                      (Get-Item -LiteralPath $image).LinkType) { throw }
-                  $programs += $image
-                  Write-Host "WebView2 candidate $($version.Name)"
+              $stage = 'runtime-base'
+              $root = Test-G6RuntimeDirectory $base
+              if (!$root) { continue }
+              $stage = 'runtime-read'
+              foreach ($version in (Get-ChildItem -LiteralPath $root -Directory -Force)) {
+                $stage = 'runtime-directory'
+                if (($version.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $version.LinkType) { throw }
+                $stage = 'runtime-file'
+                $images = @(Get-ChildItem -LiteralPath $version.FullName -Filter 'msedgewebview2.exe' -Force)
+                if ($images.Count -gt 1) { throw }
+                if ($images.Count -eq 1) {
+                  $binary = $images[0]
+                  $stage = 'runtime-identity'
+                  if (!(Test-G6RuntimeImage $version $binary)) { throw }
+                  $kind = if ($binary.LinkType -eq 'HardLink') { 'hardlink' } else { 'file' }
+                  $programs += $binary.FullName
+                  Write-Host "WebView2 candidate $($version.Name) kind=$kind"
                 }
               }
             }
+            $stage = 'runtime-missing'
             if ($programs.Count -lt 2) { throw }
             $stage = 'firewall-profiles'
             $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)

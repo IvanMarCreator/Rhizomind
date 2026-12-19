@@ -14,6 +14,52 @@ function Test-G6Context($Context) {
     return $true
 }
 
+function Test-G6CurrentContext {
+    return Test-G6Context @{
+        GITHUB_ACTIONS = $env:GITHUB_ACTIONS; RUNNER_ENVIRONMENT = $env:RUNNER_ENVIRONMENT
+        RUNNER_OS = $env:RUNNER_OS; GITHUB_REPOSITORY = $env:GITHUB_REPOSITORY
+        GITHUB_EVENT_NAME = $env:GITHUB_EVENT_NAME; GITHUB_REF = $env:GITHUB_REF
+        RHIZOMIND_NET_EXPERIMENT = $env:RHIZOMIND_NET_EXPERIMENT
+    }
+}
+
+# Проверяем каждый компонент до чтения следующего. На машине может не быть
+# установки в одном из трёх каталогов. Остальные ошибки не означают отсутствие.
+function Test-G6RuntimeDirectory([string]$Base) {
+    if (!(Test-G6CurrentContext)) { throw 'context' }
+    try {
+        $base = $Base.TrimEnd('\')
+        if ($base -notmatch '\A[a-z]:\\[^:]+\z' -or [IO.Path]::GetFullPath($base) -ne $base) { throw 'base' }
+        $dir = $base.Substring(0,3)
+        $parts = ($base.Substring(3) + '\Microsoft\EdgeWebView\Application').Split('\')
+        foreach ($part in @('') + $parts) {
+            if ($part) { $dir = [IO.Path]::Combine($dir, $part) }
+            $entry = Get-Item -LiteralPath $dir -Force -ErrorAction Stop
+            if (!($entry.Attributes -band [IO.FileAttributes]::Directory) -or
+                ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $entry.LinkType) { throw 'redirect' }
+        }
+        return $dir
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return $null
+    } catch { throw 'runtime-directory' }
+}
+
+# Evergreen и Edge одной версии могут делить файл через жёсткую ссылку NTFS.
+# Для каталогов, точек повторной обработки и тестового EXE исключений нет.
+function Test-G6RuntimeImage($Version, $File) {
+    try {
+        return $Version.Name -cmatch '\A[0-9]+(?:\.[0-9]+){3}\z' -and
+            [IO.Path]::GetFileName($Version.FullName) -ceq $Version.Name -and
+            ($Version.Attributes -band [IO.FileAttributes]::Directory) -and
+            !($Version.Attributes -band [IO.FileAttributes]::ReparsePoint) -and !$Version.LinkType -and
+            $File.Name -ieq 'msedgewebview2.exe' -and
+            $File.FullName -ieq [IO.Path]::Combine($Version.FullName, 'msedgewebview2.exe') -and
+            $null -ne $File.Attributes -and
+            !($File.Attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) -and
+            [string]$File.LinkType -cin '', 'HardLink'
+    } catch { return $false }
+}
+
 function Test-G6Programs($Programs, [string]$Executable, [string[]]$Runtimes) {
     if ($Programs -isnot [array] -or !$Runtimes.Count -or $Programs.Count -ne 1 + $Runtimes.Count -or
         $Programs[0] -ne $Executable) { return $false }
@@ -95,12 +141,7 @@ function Test-G6Control($OutputText, $Events, $RootPid) {
 }
 
 if ($LibraryOnly) { return }
-if ($Mode -cnotin 'graph','control' -or !(Test-G6Context @{
-    GITHUB_ACTIONS = $env:GITHUB_ACTIONS; RUNNER_ENVIRONMENT = $env:RUNNER_ENVIRONMENT
-    RUNNER_OS = $env:RUNNER_OS; GITHUB_REPOSITORY = $env:GITHUB_REPOSITORY
-    GITHUB_EVENT_NAME = $env:GITHUB_EVENT_NAME; GITHUB_REF = $env:GITHUB_REF
-    RHIZOMIND_NET_EXPERIMENT = $env:RHIZOMIND_NET_EXPERIMENT
-})) {
+if ($Mode -cnotin 'graph','control' -or !(Test-G6CurrentContext)) {
     Write-Output 'G6: refused'
     exit 1
 }
@@ -113,14 +154,16 @@ function Assert-G6Block {
     $script:stage = 'runtimes'
     $runtimes = @(
         foreach ($base in @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $env:LOCALAPPDATA)) {
-            $dir = Join-Path $base 'Microsoft\EdgeWebView\Application'
-            if (!(Test-Path -LiteralPath $dir)) { continue }
+            $dir = Test-G6RuntimeDirectory $base
+            if (!$dir) { continue }
             foreach ($item in Get-ChildItem -LiteralPath $dir -Directory -Force) {
-                $path = Join-Path $item.FullName 'msedgewebview2.exe'
-                if (!(Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-                if ($item.Name -notmatch '^\d+\.\d+\.\d+\.\d+$' -or $item.LinkType -or
-                    (Get-Item -LiteralPath $path).LinkType) { throw 'runtime' }
-                $path
+                if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType) { throw 'directory' }
+                $images = @(Get-ChildItem -LiteralPath $item.FullName -Filter 'msedgewebview2.exe' -Force)
+                if ($images.Count -gt 1) { throw 'ambiguous' }
+                if ($images.Count -eq 1) {
+                    if (!(Test-G6RuntimeImage $item $images[0])) { throw 'runtime' }
+                    $images[0].FullName
+                }
             }
         }
     )
