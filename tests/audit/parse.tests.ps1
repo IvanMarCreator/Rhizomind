@@ -1,7 +1,8 @@
 ﻿# Модульные тесты помощника сетевого аудита (задача 3.3б, решение владельца 102):
 # разбор журнала Process Monitor на образце CSV и мелкие функции.
-# Запуск: powershell -NoProfile -ExecutionPolicy Bypass -File tests/audit/parse.tests.ps1
+# Только итог по сети, без файлов и запуска приложений: pwsh -NoProfile -File tests/audit/parse.tests.ps1 -VerdictOnly
 # Без Pester: каждая проверка печатает OK/FAIL, при любой ошибке код выхода 1.
+param([switch] $VerdictOnly)
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { $null = $_ }
 
@@ -15,6 +16,57 @@ function Check([string] $name, [bool] $condition, [string] $detail = '') {
 }
 
 Write-Host "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+
+# Write-Host попадает в поток 6. Строки отчёта перехватываем в памяти только на время вызова.
+function Get-TestVerdict($Analysis, [int] $LiveCount = 0, [switch] $NoPm, [switch] $WithPoll) {
+  $lines = New-Object System.Collections.Generic.List[string]
+  function Note([string] $text) { $lines.Add($text) }
+  $messages = Write-NetVerdict -Analysis $Analysis -LiveCount $LiveCount -NoPm ([bool]$NoPm) -WithPoll ([bool]$WithPoll) 6>&1
+  return @{ Console = ($messages -join ' '); Report = ($lines -join ' ') }
+}
+
+$full = @{ Rows = 40; RootPid = 1; RootRows = 5; MissingColumns = @(); NetOwn = @{}
+  Classes = @{ File = 1; Registry = 2; Process = 4; Network = 33 } }
+$coverage = & {
+  function Note {}
+  function Write-Table {}
+  Write-ProcmonReport -Analysis $full 6>&1
+}
+Check 'покрытие — четыре класса не подтверждают захват выхода' (
+  ($coverage -join ' ') -match 'события Rhizomind.*четыре класса.*проверьте.*завершение всех процессов' -and
+  ($coverage -join ' ') -notmatch 'журнал полный')
+$partial = $full.Clone()
+$partial.RootRows = 0
+$grouped = $full.Clone()
+$grouped.NetOwn = @{ 'synthetic-group' = 33 }
+$incomplete = $partial.Clone()
+$incomplete.NetOwn = $grouped.NetOwn
+$clean = Get-TestVerdict $full
+$noLog = Get-TestVerdict $null -NoPm -WithPoll
+$gaps = Get-TestVerdict $partial -WithPoll
+$both = Get-TestVerdict $grouped -LiveCount 2 -WithPoll
+$found = Get-TestVerdict $incomplete
+$polled = Get-TestVerdict $null -NoPm -LiveCount 2 -WithPoll
+foreach ($channel in 'Console', 'Report') {
+  Check "итог $channel — в проверенном журнале не найдено обращений" (
+    $clean[$channel] -match 'обращений.*не найдено' -and $clean[$channel] -notmatch 'не доказано|нарушение|опрос')
+  Check "итог $channel — без журнала не исключены короткие соединения при выходе" (
+    $noLog[$channel] -match 'не доказано' -and $noLog[$channel] -match 'Process Monitor.*не снимался' -and
+    $noLog[$channel] -match 'короткие соединения.*при выходе' -and $noLog[$channel] -notmatch 'не обращались|\bOK\b')
+  Check "итог $channel — неполный журнал с конкретной причиной" (
+    $gaps[$channel] -match 'не доказано.*нет ни одного события корневого процесса' -and $gaps[$channel] -notmatch '\bOK\b')
+  Check "итог $channel — группы и опрос без сложения или просьбы о пересылке" (
+    $both[$channel] -match 'нарушение' -and $both[$channel] -match 'групп.*журнал[ае] — 1\.' -and
+    $both[$channel] -match 'находок опроса — 2\.' -and $both[$channel] -match 'пересекаться' -and
+    $both[$channel] -notmatch '3 обращени|33 обращени|пришлите|synthetic-group')
+  Check "итог $channel — неполнота не отменяет найденные сетевые события" (
+    $found[$channel] -match 'нарушение' -and $found[$channel] -match 'нет ни одного события корневого процесса' -and
+    $found[$channel] -notmatch 'не найдено|находок опроса')
+  Check "итог $channel — находка опроса без журнала блокирует приёмку" (
+    $polled[$channel] -match 'находок опроса — 2\.' -and $polled[$channel] -match 'приёмку остановить' -and
+    $polled[$channel] -match 'короткие соединения.*при выходе' -and $polled[$channel] -notmatch 'не найдено|\bOK\b')
+}
+if ($VerdictOnly) { exit [int]($script:Failures -gt 0) }
 
 # --- Разбор образца ----------------------------------------------------------
 
@@ -164,7 +216,8 @@ try {
   $t1 = ''
   if (Test-Path -LiteralPath (Join-Path $out1 'results.md')) { $t1 = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $out1 'results.md') }
   Check '-AnalyzeOnly: results.md с классами событий' ($t1 -like '*Классы событий в журнале (все процессы): файлы *, реестр *, процессы *, сеть *') $t1
-  Check '-AnalyzeOnly: в образце сеть движка — итог «нарушение»' ($t1 -like '*найдено * обращений — нарушение*')
+  Check '-AnalyzeOnly: в образце сеть движка — итог «нарушение» и две группы' (
+    $t1 -match 'нарушение.*групп.*журнал[ае] — 2\.' -and $t1 -notmatch 'находок опроса')
   Check '-AnalyzeOnly: временная папка движка найдена по командной строке в журнале' ($t1 -like '*rhizomind-webview-4242-0123456789abcdef*')
   Check '-AnalyzeOnly: записи движка во временной папке не попали в «не учтено»' (-not ((Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $out1 'summary-files.csv')) -like '*rhizomind-webview-4242*'))
 

@@ -6,6 +6,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
+import { getSystemErrorMap } from 'node:util';
 import { expect, test } from 'vitest';
 import { WEBDRIVER_BUILD_MARKER } from '../../tools/package-portable/build-kind.ts';
 import { assertGraphBinary, assertResources, resources, unpackCheckedGraph } from '../../tools/graph-benchmark/package.ts';
@@ -40,13 +41,72 @@ test('graphTrace сообщает только фиксированные кат
     [path.join(local, 'D3DSCache/1234567890abcdef/shader.bin'), 'accounted'],
   ]);
   expect(() => checkFiles(before, during, local, temp, new Set(), current)).toThrow(new Error(
-    'Неучтённые изменения при работе (5) — TEMP, каталог, создание = 1 | TEMP, файл, создание = 2' +
-    ' | недавние документы, файл, удаление = 1 | профиль редактора, файл, изменение = 1',
+    'Неучтённые изменения при работе (5) — Recent, файл, удаление = 1 | TEMP, каталог, создание = 1' +
+    ' | TEMP, файл, создание = 2 | профиль редактора, файл, изменение = 1',
   ));
   expect(() => checkFiles(new Map(), new Map([[path.join(current, 'private-cache'), 'stamp']]),
     local, temp, new Set())).toThrow(new Error(
     'Неучтённые изменения после выхода (1) — профиль WebView2, файл, создание = 1',
   ));
+});
+
+test('graphTrace различает точные пути Recent и отклоняет даже краткое совпадение с контролем', () => {
+  const local = path.resolve('private-user', 'local');
+  const recent = path.resolve('private-user', 'roaming', 'Microsoft', 'Windows', 'Recent');
+  const custom = path.join(recent, 'CustomDestinations', 'private.secret');
+  const auto = path.join(recent, 'AutomaticDestinations', 'private.secret');
+  const other = path.join(recent, 'CustomDestinationsExtra', 'private.secret');
+  const start: Snapshot = new Map([[custom, 'before'], [auto, 'before'], [other, 'before']]);
+  const control = new Map(start).set(custom, 'control');
+  const launch = new Map(control).set(other, 'noise');
+  const during = new Map(launch).set(custom, 'live');
+  const after = new Map(launch).set(auto, 'exit');
+  expect(recentSummary(recent, start, control, launch, during, after)).toBe(
+    'контроль, CustomDestinations = 1 | до запуска, Recent прочее = 1 | ' +
+    'при работе, CustomDestinations = 1, совпало с контролем = 1 | после выхода, AutomaticDestinations = 1, совпало с контролем = 0',
+  );
+  const check = (sample: Snapshot, current?: string) =>
+    () => checkFiles(launch, sample, local, path.join(local, 'temp'), new Set(), current);
+  expect(check(during, path.join(local, 'temp', 'profile'))).toThrow(new Error(
+    'Неучтённые изменения при работе (1) — CustomDestinations, файл, изменение = 1',
+  ));
+  expect(check(during)).toThrow(new Error('Неучтённые изменения после выхода (1) — CustomDestinations, файл, изменение = 1'));
+  expect(() => checkFiles(launch, during, local, path.join(local, 'temp'), new Set(), 'current', after)).toThrow(new Error(
+    'Неучтённые изменения при работе (1) — CustomDestinations, файл, изменение = 1 | ' +
+    'Неучтённые изменения после выхода (1) — AutomaticDestinations, файл, изменение = 1',
+  ));
+  expect(recentSummary(recent, start, start, start, start, start)).toBe(
+    'контроль = 0 | до запуска = 0 | при работе = 0 | после выхода = 0',
+  );
+});
+
+test('graphTrace замечает возврат Recent к старому снимку после запуска', () => {
+  const local = path.resolve('private-user', 'local');
+  const file = path.resolve('private-user', 'roaming', 'Microsoft', 'Windows', 'Recent', 'private.secret');
+  const empty: Snapshot = new Map();
+  const present: Snapshot = new Map([[file, 'stamp']]);
+  const verify = (before: Snapshot, launch: Snapshot, sample: Snapshot) =>
+    () => checkFiles(before, sample, local, path.join(local, 'temp'), new Set(), 'current', sample,
+      { launch, during: sample, after: sample });
+  expect(verify(empty, present, empty)).toThrow(/при работе.*Recent, файл, удаление.*после выхода.*Recent, файл, удаление/);
+  expect(verify(present, empty, present)).toThrow(/при работе.*Recent, файл, создание.*после выхода.*Recent, файл, создание/);
+  expect(verify(empty, present, present)).toThrow(/при работе.*Recent, файл, создание/);
+});
+
+test('graphTrace не обходит ссылки в пути Recent и не раскрывает путь при отказе доступа', () => {
+  const roaming = path.resolve('private-user', 'roaming');
+  const message = new Error('Недоступны метаданные Recent');
+  const visited: string[] = [];
+  expect(() => recentSnapshot(roaming, (dir) => {
+    visited.push(dir);
+    return false;
+  })).toThrow(message);
+  expect(visited).toEqual([path.join(roaming, 'Microsoft')]);
+  expect(() => recentSnapshot(roaming, () => { throw new Error(roaming); })).toThrow(message);
+  for (const code of ['EPERM', 'ENOENT']) {
+    expect(() => recentSnapshot(roaming, () => { throw Object.assign(new Error(roaming), { code }); }))
+      .toThrow(new Error('Недоступны метаданные Recent (' + code + ')'));
+  }
 });
 
 test('graphTrace разрешает лишь полную уборку прежней папки завершённого процесса', () => {
@@ -151,10 +211,17 @@ test('graphArchive отклоняет редактор и сборку с WebDri
 });
 
 type Snapshot = Map<string, string>;
+type RecentSamples = { launch: Snapshot; during: Snapshot; after: Snapshot };
+
+function metadataError(scope: string, error: unknown) {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  const known = [...getSystemErrorMap().values()].some(([name]) => name === code);
+  return new Error('Недоступны метаданные ' + scope + (known ? ' (' + code + ')' : ''));
+}
 
 // Только метаданные. Содержимое пользовательских файлов, включая vaults.json,
 // не открываем. Ссылки и точки соединения не обходим.
-function snapshot(roots: string[]): Snapshot {
+function snapshot(roots: string[], recentOnly = false): Snapshot {
   const files: Snapshot = new Map();
   function walk(dir: string) {
     let entries;
@@ -162,12 +229,12 @@ function snapshot(roots: string[]): Snapshot {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch (error) {
       // Системные папки без прав чтения и исчезнувшие временные каталоги.
-      if (!roots.includes(dir) && ['EPERM', 'EACCES', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) return;
+      if (!recentOnly && !roots.includes(dir) && ['EPERM', 'EACCES', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) return;
       throw error;
     }
     for (const entry of entries) {
       const file = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
         files.set(file + path.sep, 'dir');
         walk(file);
       } else {
@@ -176,8 +243,75 @@ function snapshot(roots: string[]): Snapshot {
       }
     }
   }
-  for (const root of roots) walk(root);
+  try {
+    for (const root of roots) walk(root);
+  } catch (error) {
+    throw metadataError(recentOnly ? 'Recent' : 'профиля', error);
+  }
   return files;
+}
+
+function recentSnapshot(roaming: string, directory = (dir: string) => lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+  let dir = roaming;
+  try {
+    for (const name of ['Microsoft', 'Windows', 'Recent']) {
+      dir = path.join(dir, name);
+      const valid = directory(dir); // lstat не переходит по ссылкам и junction.
+      if (valid === undefined) return new Map<string, string>();
+      if (!valid) throw new Error();
+    }
+  } catch (error) {
+    throw metadataError('Recent', error);
+  }
+  return snapshot([dir], true);
+}
+
+function recentArea(file: string) {
+  const tail = /[\\/]Microsoft[\\/]Windows[\\/]Recent[\\/](.*)$/i.exec(file)?.[1];
+  if (tail === undefined) return 'Roaming';
+  if (/^CustomDestinations[\\/]/i.test(tail)) return 'CustomDestinations';
+  if (/^AutomaticDestinations[\\/]/i.test(tail)) return 'AutomaticDestinations';
+  return /[\\/]/.test(tail) ? 'Recent прочее' : 'Recent';
+}
+
+function recentPart(root: string, sample: Snapshot) {
+  const files: Snapshot = new Map();
+  const prefix = root + path.sep;
+  for (const [file, stamp] of sample) {
+    if (file !== prefix && file.startsWith(prefix)) files.set(file, stamp);
+  }
+  return files;
+}
+
+// Совпадение полного пути с контролем не устанавливает причину и никогда не разрешает запись.
+function recentSummary(root: string, start: Snapshot, control: Snapshot, launch: Snapshot, during: Snapshot, after: Snapshot) {
+  const touched = new Set<string>();
+  const lines: string[] = [];
+  const prefix = root + path.sep;
+  function compare(phase: string, from: Snapshot, to: Snapshot, matches = false) {
+    const totals = new Map<string, { count: number; matches: number }>();
+    function record(file: string) {
+      if (!file.startsWith(prefix) || file.endsWith(path.sep)) return;
+      const area = recentArea(file);
+      const row = totals.get(area) ?? { count: 0, matches: 0 };
+      row.count++;
+      if (phase === 'контроль') touched.add(file);
+      else if (touched.has(file)) row.matches++;
+      totals.set(area, row);
+    }
+    for (const [file, stamp] of from) if (to.get(file) !== stamp) record(file);
+    for (const file of to.keys()) if (file.startsWith(prefix) && !from.has(file)) record(file);
+    if (!totals.size) lines.push(phase + ' = 0');
+    for (const [area, row] of totals) {
+      lines.push(phase + ', ' + area + ' = ' + row.count +
+        (matches ? ', совпало с контролем = ' + row.matches : ''));
+    }
+  }
+  compare('контроль', start, control);
+  compare('до запуска', control, launch);
+  compare('при работе', launch, during, true);
+  compare('после выхода', launch, after, true);
+  return lines.join(' | ');
 }
 
 // Те же точные границы, что в tests/e2e/traces.test.ts и SECURITY.md,
@@ -215,7 +349,7 @@ function changeArea(file: string, local: string, temp: string) {
   // В снимке три корня. За пределами TEMP и LOCALAPPDATA остаётся APPDATA.
   const relative = path.relative(local, file).split(path.sep).join('/');
   if (!file.startsWith(local + path.sep)) {
-    return /\/Microsoft\/Windows\/Recent(?:\/|$)/i.test(relative) ? 'недавние документы' : 'Roaming';
+    return recentArea(file);
   }
   if (/^Rhizomind(?:\/|$)/i.test(relative)) return 'профиль редактора';
   if (/^D3DSCache(?:\/|$)/i.test(relative)) return 'кэш графики';
@@ -225,7 +359,7 @@ function changeArea(file: string, local: string, temp: string) {
   return 'Local';
 }
 
-function checkFiles(before: Snapshot, after: Snapshot, local: string, temp: string, live: ReadonlySet<number>, current?: string) {
+function fileIssues(before: Snapshot, after: Snapshot, local: string, temp: string, live: ReadonlySet<number>, current?: string) {
   let unexpected = 0;
   const counts = new Map<string, number>();
   function record(file: string, operation: 'создание' | 'изменение' | 'удаление') {
@@ -251,8 +385,20 @@ function checkFiles(before: Snapshot, after: Snapshot, local: string, temp: stri
   if (unexpected) {
     const phase = current ? 'при работе' : 'после выхода';
     const summary = [...counts.keys()].sort().map((group) => group + ' = ' + counts.get(group)).join(' | ');
-    throw new Error('Неучтённые изменения ' + phase + ' (' + unexpected + ') — ' + summary);
+    return 'Неучтённые изменения ' + phase + ' (' + unexpected + ') — ' + summary;
   }
+}
+
+function checkFiles(before: Snapshot, sample: Snapshot, local: string, temp: string, live: ReadonlySet<number>,
+  current?: string, after?: Snapshot, recent?: RecentSamples) {
+  // Оба исходных сравнения обязательны. Проверяем также возврат к старому
+  // состоянию, если Recent успел измениться до непосредственного запуска.
+  const issues = [fileIssues(before, sample, local, temp, live, current) ??
+    (recent && fileIssues(recent.launch, recent.during, local, temp, live, current))];
+  if (after) issues.push(fileIssues(before, after, local, temp, live) ??
+    (recent && fileIssues(recent.launch, recent.after, local, temp, live)));
+  const message = issues.filter(Boolean).join(' | ');
+  if (message) throw new Error(message);
 }
 
 function checkRegistry(before: RegExport, after: RegExport, name: string) {
@@ -340,13 +486,15 @@ function registry(dir: string) {
 function folder(name: string) {
   const dir = process.env[name];
   if (!dir) throw new Error('Не задана папка ' + name);
-  return realpathSync.native(dir);
+  try { return realpathSync.native(dir); }
+  catch (error) { throw metadataError('профиля', error); }
 }
 
 test.skipIf(process.platform !== 'win32')('автономный EXE — следы в профиле, кэше, TEMP и HKCU', async () => {
   const local = folder('LOCALAPPDATA');
   const temp = folder('TEMP');
-  const roots = [local, folder('APPDATA')];
+  const roaming = folder('APPDATA');
+  const roots = [local, roaming];
   if (!roots.some((dir) => temp.startsWith(dir + path.sep))) roots.push(temp);
   mkdirSync(workDir, { recursive: true });
   const dir = mkdtempSync(path.join(workDir, 'trace-'));
@@ -359,9 +507,12 @@ test.skipIf(process.platform !== 'win32')('автономный EXE — след
       if (name === null || exists || name.toLowerCase() === 'rhizomind') touched = true;
     });
     try {
+      const start = recentSnapshot(roaming);
       const live = new Set(processes().map((p) => p.ProcessId));
+      const control = recentSnapshot(roaming);
       const initialRegistry = registry(dir);
       const before = snapshot(roots);
+      const launch = recentSnapshot(roaming);
       const app = spawn(exe, [], { stdio: 'ignore', cwd: path.dirname(exe) });
       const exit = new Promise<number | null>((resolve, reject) => {
         app.once('exit', resolve);
@@ -419,10 +570,12 @@ test.skipIf(process.platform !== 'win32')('автономный EXE — след
           await pause(500);
         }
         const after = snapshot(roots);
+        const root = path.join(roaming, 'Microsoft', 'Windows', 'Recent');
+        const recent = { launch, during: recentPart(root, during), after: recentPart(root, after) };
+        console.info('Изменения файлов Recent', recentSummary(root, start, control, launch, recent.during, recent.after));
         checkRegistry(initialRegistry, registry(dir), data[0].name);
         expect(touched, 'Изменился профиль редактора').toBe(false);
-        checkFiles(before, during, local, temp, live, current);
-        checkFiles(before, after, local, temp, live);
+        checkFiles(before, during, local, temp, live, current, after, recent);
       } finally {
         // При падении проверки дать приложению убрать временный профиль.
         const running = () => app.exitCode === null && app.signalCode === null;
