@@ -69,14 +69,138 @@ function Test-G6Programs($Programs, [string]$Executable, [string[]]$Runtimes) {
     return $true
 }
 
-function Test-G6Rule($Rule, $Filters, [int]$Index, [string]$Program, [ref]$Field) {
+# CurrentProfileTypes — маска NET_FW_PROFILE_TYPE2. Сверяем её с категориями
+# подключений. Повторение категории на разных интерфейсах допустимо.
+function Resolve-G6ActiveProfiles($Mask, $Categories) {
+    if ($Mask -isnot [int] -or $Mask -lt 1 -or $Mask -gt 7) { throw 'profile-mask' }
+    $bits = [ordered]@{ DomainAuthenticated = 1; Private = 2; Public = 4 }
+    $seen = 0
+    foreach ($category in $Categories) {
+        if ($category -isnot [string] -or $category -cnotin $bits.Keys) { throw 'category' }
+        $seen = $seen -bor $bits[$category]
+    }
+    if ($seen -ne $Mask) { throw 'profile-mismatch' }
+    if ($seen -band 1) { 'Domain' }
+    if ($seen -band 2) { 'Private' }
+    if ($seen -band 4) { 'Public' }
+}
+
+function Get-G6ActiveProfiles {
+    if (!(Test-G6CurrentContext)) { throw 'context' }
+    try {
+        $policy = New-Object -ComObject HNetCfg.FwPolicy2 -ErrorAction Stop
+        $mask = $policy.CurrentProfileTypes
+        $categories = @(foreach ($item in Get-NetConnectionProfile -ErrorAction Stop) {
+            [string]$item.NetworkCategory
+        })
+        if ($policy.CurrentProfileTypes -ne $mask) { throw 'changed' }
+        Resolve-G6ActiveProfiles $mask $categories
+    } catch { throw 'active-profiles' }
+}
+
+function Test-G6ActiveClaim($Claim, $Current) {
+    if ($Claim -isnot [array] -or !$Claim.Count -or $Claim.Count -ne $Current.Count) { return $false }
+    for ($i = 0; $i -lt $Current.Count; $i++) {
+        if (!$Current[$i].Equals($Claim[$i])) { return $false }
+    }
+    return $true
+}
+
+function Test-G6Profiles($Profiles, [ref]$Field) {
+    $issues = [Collections.Generic.List[string]]::new()
+    if ($Profiles.Count -ne 3) { $issues.Add('profile-count') }
+    foreach ($name in 'Domain','Private','Public') {
+        $match = @($Profiles | Where-Object Name -CEQ $name)
+        if ($match.Count -ne 1) { $issues.Add('profile-name'); continue }
+        try { $on = [string]$match[0].Enabled -ceq 'True' } catch { $on = $false }
+        try { $local = [string]$match[0].AllowLocalFirewallRules -cin 'True','NotConfigured' } catch { $local = $false }
+        if (!$on) { $issues.Add('profile-enabled') }
+        if (!$local) { $issues.Add('profile-local-rules') }
+        try {
+            $excluded = $match[0].DisabledInterfaceAliases
+            if ([string]$excluded -ceq 'NotConfigured') { $issues.Add('profile-disabled-interfaces-not-configured') }
+            elseif ($null -ne $excluded -and @($excluded).Count) { $issues.Add('profile-disabled-interfaces-other') }
+        } catch { $issues.Add('profile-disabled-interfaces-missing') }
+    }
+    if ($Field) { $Field.Value = $issues.ToArray() }
+    return !$issues.Count
+}
+
+# MSFT_NetFirewallRule.EnforcementStatus — массив uint16, без соответствия
+# позиций профилям. Особый случай Any — ровно одна пара Full и InactiveProfile.
+function Get-G6EnforcementCode($Value, [switch]$Raw) {
+    if ($Value -is [array]) {
+        if (!$Value.Length) { return 'empty' }
+        if ($Value.Rank -eq 1 -and $Value.Length -eq 2 -and
+            $Value[0] -isnot [array] -and $Value[1] -isnot [array]) {
+            $a = Get-G6EnforcementCode $Value[0] -Raw:$Raw
+            $b = Get-G6EnforcementCode $Value[1] -Raw:$Raw
+            if ("$a-$b" -cin '1-5','5-1') { return '1-5' }
+        }
+        if ($Value.Rank -ne 1 -or $Value.Length -ne 1) { return 'multiple' }
+        $Value = $Value[0]
+    }
+    if ($null -eq $Value -or ($Value -is [string] -and !$Value.Length)) { return 'empty' }
+    if (!$Raw -and $Value -is [string] -and $Value.Trim().Equals('Full')) { return '1' }
+    if (!$Raw -and $Value -is [string] -and $Value.Trim().Equals('InactiveProfile')) { return '5' }
+    if (!$Raw -and $Value -is [enum]) {
+        if (($Value.ToString() -ceq 'Full') -ne ([long]$Value -eq 1)) { return 'unknown' }
+        if (($Value.ToString() -ceq 'InactiveProfile') -ne ([long]$Value -eq 5)) { return 'unknown' }
+        $Value = [long]$Value
+    }
+    if ($Value.GetType() -notin [byte],[int16],[uint16],[int],[uint32],[long],[uint64] -or
+        $Value -lt 0 -or $Value -gt 23) { return 'unknown' }
+    return [string][int]$Value
+}
+
+# Только фиксированные категории. Значения вложенных свойств не извлекаем.
+function Get-G6AdapterShape($Value) {
+    $shape = 'single'
+    if ($Value -is [array]) {
+        if ($Value.Rank -ne 1 -or $Value.Length -notin 1,2) { return 'array-other' }
+        $shape = 'array'
+    }
+    foreach ($part in @($Value)) {
+        if ($null -eq $part) { $shape += '-empty' }
+        elseif ($part -is [string]) {
+            $shape += switch -CaseSensitive ($part.Trim()) {
+                'Full' { '-text-full' }
+                'InactiveProfile' { '-text-inactive' }
+                'FullyEnforced' { '-text-fully-enforced' }
+                'NotApplicable' { '-text-not-applicable' }
+                default { '-text-other' }
+            }
+        } elseif ($part -is [enum]) { $shape += '-enum' }
+        elseif ($part -is [array]) { $shape += '-array' }
+        elseif ($part.GetType() -in [byte],[int16],[uint16],[int],[uint32],[long],[uint64]) { $shape += '-number' }
+        elseif ($part.PSObject.Properties['Value']) { $shape += '-object-value' }
+        else { $shape += '-object' }
+    }
+    return $shape
+}
+
+function Test-G6Rule($Rule, $Filters, [int]$Index, [string]$Program, [ref]$Field,
+                     [string]$Scope = 'Any', [int]$ActiveCount = 0) {
+    $issues = [Collections.Generic.List[string]]::new()
+    $ruleName = "rhizomind-g6-$Index"
+    if ($Scope -cne 'Any') { $ruleName += "-$Scope" }
     $required = [ordered]@{
-        Name = "rhizomind-g6-$Index"; Enabled = 'True'; Action = 'Block'; Direction = 'Outbound'
-        Profile = 'Any'; PrimaryStatus = 'OK'; EnforcementStatus = 'Full'
+        Name = $ruleName; Enabled = 'True'; Action = 'Block'; Direction = 'Outbound'
+        Profile = $Scope; PrimaryStatus = 'OK'
     }
     foreach ($key in $required.Keys) {
-        if ($Field) { $Field.Value = "rule-$key" }
-        if ([string]$Rule.$key -ne $required[$key]) { return $false }
+        try { $ok = [string]$Rule.$key -eq $required[$key] } catch { $ok = $false }
+        if (!$ok) { $issues.Add("rule-$key") }
+    }
+    try { $value = $Rule.EnforcementStatus; $adapter = Get-G6EnforcementCode $value }
+    catch { $value = $null; $adapter = 'unknown' }
+    try { $original = Get-G6EnforcementCode $Rule.CimInstanceProperties['EnforcementStatus'].Value -Raw }
+    catch { $original = 'unknown' }
+    $mixed = $Scope -ceq 'Any' -and $ActiveCount -in 1,2 -and $adapter -eq '1-5'
+    if ($adapter -ne $original -or ($adapter -ne '1' -and !$mixed)) {
+        $issues.Add("rule-EnforcementStatus-PS-$adapter")
+        $issues.Add("rule-EnforcementStatus-CIM-$original")
+        $issues.Add("rule-EnforcementStatus-PS-type-$(Get-G6AdapterShape $value)")
     }
     $expected = @{
         Application = @{ Program = $Program; Package = 'Any' }
@@ -88,12 +212,17 @@ function Test-G6Rule($Rule, $Filters, [int]$Index, [string]$Program, [ref]$Field
                       Authentication = 'NotRequired'; Encryption = 'NotRequired' }
     }
     foreach ($name in $expected.Keys) {
+        if ($null -eq $Filters[$name] -or @($Filters[$name]).Count -ne 1) {
+            $issues.Add("filter-$name")
+            continue
+        }
         foreach ($key in $expected[$name].Keys) {
-            if ($Field) { $Field.Value = "filter-$name-$key" }
-            if ([string]$Filters[$name].$key -ne $expected[$name][$key]) { return $false }
+            try { $ok = [string]$Filters[$name].$key -eq $expected[$name][$key] } catch { $ok = $false }
+            if (!$ok) { $issues.Add("filter-$name-$key") }
         }
     }
-    return $true
+    if ($Field) { $Field.Value = $issues.ToArray() }
+    return !$issues.Count
 }
 
 # Селектор событий возвращает только нужные поля. ProcessId в 4688 относится к родителю.
@@ -169,7 +298,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $WarningPreference = $VerbosePreference = $ProgressPreference = 'SilentlyContinue'
 
-function Assert-G6Block {
+function Assert-G6Block([switch]$Retry) {
     $script:stage = 'runtimes'
     $runtimes = @(
         foreach ($base in @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $env:LOCALAPPDATA)) {
@@ -188,24 +317,51 @@ function Assert-G6Block {
     )
     $script:stage = 'programs'
     if (!(Test-G6Programs $programs $exe $runtimes)) { throw 'list' }
+    $script:stage = 'active-profiles'
+    $active = @(Get-G6ActiveProfiles)
+    if (!(Test-G6ActiveClaim $claimedProfiles $active)) { throw 'active' }
     $script:stage = 'profiles'
     $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
-    if ($profiles.Count -ne 3) { throw 'profiles' }
-    $script:stage = 'disabled'
-    foreach ($profile in $profiles) {
-        if ([string]$profile.Enabled -ne 'True' -or [string]$profile.AllowLocalFirewallRules -eq 'False') { throw 'disabled' }
-    }
+    $reasons = [Collections.Generic.List[string]]::new()
+    $profileFields = $null
+    $profilesOk = Test-G6Profiles $profiles ([ref]$profileFields)
+    if (!$profilesOk) { $reasons.AddRange($profileFields) }
     for ($i = 0; $i -lt $programs.Count; $i++) {
-        $script:stage = 'rule'
-        $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name "rhizomind-g6-$i"
-        if (@($rule).Count -ne 1) { throw 'rule' }
-        $filters = @{}
-        foreach ($name in 'Application','Port','Address','Interface','InterfaceType','Service','Security') {
-            $script:stage = "filter-$name"
-            $filters[$name] = $rule | & "Get-NetFirewall$($name)Filter"
-            if (@($filters[$name]).Count -ne 1) { throw 'filter' }
+        # Any остаётся даже при смене профиля. На каждом действующем
+        # профиле требуем также своё правило с единственным статусом Full.
+        foreach ($scope in @('Any') + $active) {
+            $script:stage = 'rule'
+            $ruleName = "rhizomind-g6-$i"
+            if ($scope -cne 'Any') { $ruleName += "-$scope" }
+            try { $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name $ruleName }
+            catch { $rule = $null }
+            if ($null -eq $rule -or @($rule).Count -ne 1) {
+                $reasons.Add('rule')
+                continue
+            }
+            $filters = @{}
+            foreach ($name in 'Application','Port','Address','Interface','InterfaceType','Service','Security') {
+                $script:stage = "filter-$name"
+                try { $filters[$name] = $rule | & "Get-NetFirewall$($name)Filter" }
+                catch { $filters[$name] = $null }
+            }
+            $script:stage = 'filters'
+            $fields = $null
+            if (!(Test-G6Rule $rule $filters $i $programs[$i] ([ref]$fields) $scope $active.Count)) {
+                $reasons.AddRange($fields)
+            }
         }
-        if (!(Test-G6Rule $rule $filters $i $programs[$i] ([ref]$script:stage))) { throw 'filters' }
+    }
+    $script:stage = 'active-recheck'
+    if (!(Test-G6ActiveClaim $claimedProfiles @(Get-G6ActiveProfiles))) { throw 'changed' }
+    if ($reasons.Count) {
+        $script:stage = 'rules'
+        Write-Host ('G6: ' + (($reasons | Sort-Object -Unique) -join ','))
+        if (!$Retry -or !$profilesOk) { throw 'rules' }
+        # Только при начальной установке допускаем задержку применения.
+        # Повторная проверка заново читает все профили, правила и фильтры.
+        Start-Sleep -Seconds 2
+        Assert-G6Block
     }
 }
 
@@ -388,12 +544,21 @@ $selectors = @{}
 try {
     . (Join-Path $PSScriptRoot 'network-events.ps1')
     $base = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-    $relative = if ($Mode -eq 'graph') { 'src-tauri\target-graph\release\rhizomind.exe' }
+    $stage = 'host-path'
+    $relative = if ($Mode -eq 'graph') { 'scratchpad\graph04-net-host\rhizomind-graph-benchmark.exe' }
                 else { 'scratchpad\graph04-net-probe\t06probe.exe' }
     $exe = Join-Path $base $relative
-    if ((Get-Item -LiteralPath $exe).LinkType) { throw 'host' }
+    $stage = 'host-read'
+    $file = Get-Item -LiteralPath $exe -Force
+    $stage = 'host-link'
+    if ($file.LinkType -or ($file.Attributes -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint))) {
+        throw 'host'
+    }
+    $stage = 'program-list'
     $programs = ConvertFrom-Json -InputObject $env:RHIZOMIND_BLOCKED_PROGRAMS -NoEnumerate
-    Assert-G6Block
+    $stage = 'profile-list'
+    $claimedProfiles = ConvertFrom-Json -InputObject $env:RHIZOMIND_ACTIVE_PROFILES -NoEnumerate
+    Assert-G6Block -Retry
     # WFP указывает устройство, а 4688 — букву тома. Сопоставляем только проверенные диски.
     $stage = 'volume'
     Add-Type -Namespace G6 -Name Volume -MemberDefinition @'

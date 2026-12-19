@@ -169,4 +169,129 @@ $row.'Exclusion Setting' = 'Success'
 Check 'audit exclusion' (!(Test-G6AuditPolicy $row $termination $false))
 $row.PSObject.Properties.Remove('Exclusion Setting')
 Check 'audit missing exclusion column' (!(Test-G6AuditPolicy $row $termination $false))
+
+# ActiveStore представлен двумя независимо задаваемыми свойствами. Никаких
+# обращений к брандмауэру, даже при недоступности одного представления.
+$rule = [pscustomobject]@{
+  Name = 'rhizomind-g6-0'; Enabled = 'True'; Action = 'Block'; Direction = 'Outbound'
+  Profile = 'Any'; PrimaryStatus = 'OK'; EnforcementStatus = 'Full'
+  CimInstanceProperties = @{ EnforcementStatus = @{ Value = [uint16[]]@(1) } }
+}
+$filters = @{
+  Application = @{ Program = $program; Package = 'Any' }
+  Port = @{ Protocol = 'Any'; LocalPort = 'Any'; RemotePort = 'Any' }
+  Address = @{ LocalAddress = 'Any'; RemoteAddress = 'Any' }
+  Interface = @{ InterfaceAlias = 'Any' }; InterfaceType = @{ InterfaceType = 'Any' }
+  Service = @{ Service = 'Any' }
+  Security = @{ LocalUser = 'Any'; RemoteUser = 'Any'; RemoteMachine = 'Any'
+                Authentication = 'NotRequired'; Encryption = 'NotRequired' }
+}
+$codes = $null
+Check 'rule full with original status' (Test-G6Rule $rule $filters 0 $program ([ref]$codes))
+$rule.EnforcementStatus = [uint16[]]@(1)
+Check 'rule numeric adapter' (Test-G6Rule $rule $filters 0 $program ([ref]$codes))
+$rule.EnforcementStatus = @('InactiveProfile','Full')
+$rule.CimInstanceProperties.EnforcementStatus.Value = [uint16[]]@(5,1)
+Check 'any active and inactive combined' (Test-G6Rule $rule $filters 0 $program ([ref]$codes) Any 1)
+$rule.EnforcementStatus = @(' Full ', ' InactiveProfile ')
+Check 'adapter padding needs matching raw pair' (Test-G6Rule $rule $filters 0 $program ([ref]$codes) Any 1)
+$rule.EnforcementStatus = @('FullyEnforced','private')
+Check 'unverified adapter names stay blocked' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) Any 1) -and
+  $codes -contains 'rule-EnforcementStatus-PS-type-array-text-fully-enforced-text-other')
+$rule.EnforcementStatus = @([pscustomobject]@{Value='private'},'Full')
+Check 'adapter object value never disclosed or accepted' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) Any 1) -and
+  $codes -contains 'rule-EnforcementStatus-PS-type-array-object-value-text-full' -and ($codes -join ',') -notmatch 'private')
+$rule.EnforcementStatus = @('InactiveProfile','Full')
+Check 'no inactive profile' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) Any 3))
+Check 'missing active evidence' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)))
+$rule.EnforcementStatus = @('Full','InactiveProfile')
+Check 'any equivalent set' (Test-G6Rule $rule $filters 0 $program ([ref]$codes) Any 2)
+foreach ($badPair in @(@(1),@(5),@(1,5,5),@(1,19),@(1,1),@(5,5),@(1,'InactiveProfile'))) {
+  $rule.CimInstanceProperties.EnforcementStatus.Value = $badPair
+  Check 'any requires two matching sources' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) Any 1))
+}
+foreach ($scope in 'Domain','Private','Public') {
+  $rule.Profile = $scope
+  $rule.Name = "rhizomind-g6-0-$scope"
+  $rule.EnforcementStatus = @('InactiveProfile','Full')
+  $rule.CimInstanceProperties.EnforcementStatus.Value = [uint16[]]@(5,1)
+  Check 'active scoped rule forbids inactive' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) $scope 1))
+  $rule.EnforcementStatus = 'Full'
+  $rule.CimInstanceProperties.EnforcementStatus.Value = [uint16[]]@(1)
+  Check 'scoped extra block full' (Test-G6Rule $rule $filters 0 $program ([ref]$codes) $scope 1)
+  $rule.Name = 'rhizomind-g6-0'
+  Check 'scoped block wrong name' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes) $scope 1))
+}
+$rule.Profile = 'Any'
+foreach ($bad in @(
+  @{ Value = $null; Code = 'empty' }, @{ Value = @(); Code = 'empty' }
+  @{ Value = @(1,1); Code = 'multiple' }, @{ Value = @(1,19); Code = 'multiple' }
+  @{ Value = 0; Code = '0' }, @{ Value = [uint16[]]@(19); Code = '19' }
+  @{ Value = 23; Code = '23' }, @{ Value = 24; Code = 'unknown' }
+  @{ Value = 'NotApplicable'; Code = 'unknown' }, @{ Value = '1'; Code = 'unknown' }
+  @{ Value = $true; Code = 'unknown' }, @{ Value = 'private'; Code = 'unknown' }
+)) {
+  $rule.EnforcementStatus = $bad.Value
+  $rule.CimInstanceProperties.EnforcementStatus.Value = [uint16[]]@(1)
+  Check 'rule adapter mismatch' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+    $codes -contains "rule-EnforcementStatus-PS-$($bad.Code)" -and $codes -contains 'rule-EnforcementStatus-CIM-1')
+  $rule.EnforcementStatus = 'Full'
+  $rule.CimInstanceProperties.EnforcementStatus.Value = $bad.Value
+  Check 'rule original mismatch' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+    $codes -contains 'rule-EnforcementStatus-PS-1' -and $codes -contains "rule-EnforcementStatus-CIM-$($bad.Code)")
+}
+$rule.CimInstanceProperties.EnforcementStatus.Value = 'Full'
+Check 'rule original must be numeric' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)))
+$rule.CimInstanceProperties = @{}
+Check 'rule missing original' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)))
+$rule.CimInstanceProperties = @{ EnforcementStatus = @{ Value = [uint16[]]@(19) } }
+$rule.EnforcementStatus = 'NotApplicable'
+$rule.Action = 'Allow'
+$filters.Application.Program = $other
+$filters.Address.RemoteAddress = 'private'
+$filters.Security.RemoteUser = 'private'
+$filters.Port = @($filters.Port,$filters.Port)
+$filters.Remove('Service')
+$expectedCodes = @('rule-EnforcementStatus-PS-unknown','rule-EnforcementStatus-CIM-19','rule-Action',
+  'rule-EnforcementStatus-PS-type-single-text-not-applicable',
+  'filter-Application-Program','filter-Address-RemoteAddress','filter-Security-RemoteUser','filter-Port','filter-Service')
+Check 'rule all mismatches without values' (!(Test-G6Rule $rule $filters 0 $program ([ref]$codes)) -and
+  (@($codes | Sort-Object) -join ',') -ceq (@($expectedCodes | Sort-Object) -join ','))
+
+Check 'domain mapping' ((@(Resolve-G6ActiveProfiles 1 @('DomainAuthenticated')) -join ',') -ceq 'Domain')
+Check 'combined active profiles' ((@(Resolve-G6ActiveProfiles 6 @('Public','Private','Public')) -join ',') -ceq 'Private,Public')
+Check 'all active profiles' ((@(Resolve-G6ActiveProfiles 7 @('Private','DomainAuthenticated','Public')) -join ',') -ceq 'Domain,Private,Public')
+foreach ($pair in @(
+  @{ Mask=0; Categories=@() }, @{ Mask=8; Categories=@('Public') }, @{ Mask=1; Categories=@('Public') }
+  @{ Mask=4; Categories=@('Private','Public') }, @{ Mask=4; Categories=@('Public','unknown') }
+  @{ Mask=4; Categories=@() }, @{ Mask=7; Categories=@('DomainAuthenticated','Private') }
+)) {
+  $rejected = $false
+  try { $null = Resolve-G6ActiveProfiles $pair.Mask $pair.Categories } catch { $rejected = $true }
+  Check 'unconfirmed active profiles' $rejected
+}
+$observed = @('Public')
+Check 'one profile as JSON array' (Test-G6ActiveClaim (ConvertFrom-Json '["Public"]' -NoEnumerate) $observed)
+foreach ($claim in 'Public',@('Domain'),@('Public','Public'),@(),@('Any'),@('unknown')) {
+  Check 'unconfirmed profile list' (!(Test-G6ActiveClaim $claim $observed))
+}
+$profiles = @(foreach ($name in 'Domain','Private','Public') {
+  [pscustomobject]@{ Name=$name; Enabled='True'; AllowLocalFirewallRules='NotConfigured'; DisabledInterfaceAliases=@() }
+})
+Check 'three enabled profiles' (Test-G6Profiles $profiles)
+$profiles[2].DisabledInterfaceAliases = @('private')
+Check 'excluded interface' (!(Test-G6Profiles $profiles ([ref]$codes)) -and
+  ($codes -join ',') -ceq 'profile-disabled-interfaces-other')
+$profiles[2].DisabledInterfaceAliases = @('NotConfigured')
+$profiles[0].Enabled = 'False'
+Check 'all profile issues' (!(Test-G6Profiles $profiles ([ref]$codes)) -and
+  $codes -contains 'profile-disabled-interfaces-not-configured' -and $codes -contains 'profile-enabled')
+$profiles[0].Enabled = 'True'
+$profiles[2].DisabledInterfaceAliases = @()
+$profiles[1].AllowLocalFirewallRules = 'False'
+Check 'local merge prohibited' (!(Test-G6Profiles $profiles ([ref]$codes)) -and
+  ($codes -join ',') -ceq 'profile-local-rules')
+$profiles[1].AllowLocalFirewallRules = 'True'
+$profiles[0].Name = 'Private'
+Check 'duplicate profile' (!(Test-G6Profiles $profiles))
 if ($script:failed) { exit 1 }
