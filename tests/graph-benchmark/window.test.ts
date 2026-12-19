@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { inflateSync } from 'node:zlib';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { assertGraphBinary, assertResources, checkedManifest, resources } from '../../tools/graph-benchmark/package.ts';
 import { makeScene, type Volume } from '../../tools/graph-benchmark/ui/scene.ts';
 import { applicationPath, appPids, SCREENSHOT_DIR, startApp, waitForAppExit } from '../e2e/driver.ts';
@@ -318,11 +318,12 @@ test('graphResume ждёт возвращения фокуса и повторя
     },
     execute(fn: () => unknown, arg: unknown) {
       const sample = samples[index];
-      const app = { dataset: { state: sample === 'running' || sample === 'complete' ? sample : 'interrupted' } };
+      const app = { dataset: { volume: '50000', state: sample === 'running' || sample === 'complete' ? sample : 'interrupted' } };
       const resume = { hidden: sample === 'hidden-button', disabled: sample === 'disabled', click: () => clicks.push(index) };
       const document = {
         hidden: sample === 'hidden', hasFocus: () => sample !== 'blur',
-        getElementById: (id: string) => id === 'app' ? app : id === 'resume' ? resume : null,
+        querySelector: () => null,
+        getElementById: (id: string) => id === 'app' ? app : id === 'resume' ? resume : { click() {} },
       };
       return runInNewContext(`(${fn.toString()})(arg)`, { document, arg });
     },
@@ -333,25 +334,226 @@ test('graphResume ждёт возвращения фокуса и повторя
   expect(resumed).toBe(2);
 });
 
-async function waitForSeries(b: Browser, volume: Volume) {
+test('graphDeadline фиксирует последний этап и задержку, отклоняет позднее завершение', async () => {
+  let elapsed = 0;
+  let queries = 0;
+  const b = {
+    async waitUntil(check: () => Promise<boolean>) {
+      if (!await check()) await check();
+    },
+    execute(fn: () => unknown, arg: unknown) {
+      // Подготовка до первого опроса тоже входит в десять минут.
+      elapsed = [1200, 421000, 600001][queries++] ?? 600001;
+      const complete = queries === 3;
+      const dataset = { state: complete ? 'complete' : 'running', phase: complete ? 'manual' : 'timed',
+        variant: 'B', volume: '50000' };
+      const document = {
+        hidden: false, hasFocus: () => true, querySelector: () => ({ max: 14, value: complete ? 14 : 7 }),
+        getElementById: (id: string) => id === 'app' ? { dataset } : { click() {} },
+      };
+      return runInNewContext('(' + fn.toString() + ')(arg)', { document, arg });
+    },
+  } as unknown as Browser;
+  const failure = await waitForSeries(b, 50000, () => elapsed).then(() => '', (error: Error) => error.message);
+  expect(failure).toContain('Превышен предел серии 50000');
+  expect(failure).toContain('время 600001 мс');
+  expect(failure).toContain('timed B, позиция 7/14');
+  expect(failure).toContain('ответ на 421000 мс');
+  expect(failure).toContain('без ответа 179001 мс');
+  expect(queries).toBe(3);
+});
+
+test('graphDeadline ограничивает зависший первый запрос и не отправляет следующий', async () => {
+  vi.useFakeTimers();
+  try {
+    let finish: () => void = () => undefined;
+    let count = 0;
+    const b = {
+      execute() {
+        count++;
+        return new Promise<void>((resolve) => { finish = resolve; });
+      },
+      async waitUntil(test: () => Promise<boolean>) { await test(); },
+    } as unknown as Browser;
+    const result = waitForSeries(b, 10000).then(() => '', (error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(600_000);
+    finish();
+    expect(await result).toContain('Превышен предел серии 10000');
+    expect(count).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+test('graphDeadline отделяет отказ драйвера от тайм-аута и не выводит произвольный текст', async () => {
+  for (const failAt of ['start', 'poll', 'wait']) {
+    const secret = 'C:/private/source.md';
+    const b = {
+      async waitUntil(check: () => Promise<boolean>) {
+        if (failAt === 'wait') throw new Error(secret);
+        await check();
+      },
+      execute(fn: () => unknown, arg: unknown) {
+        if (failAt === 'start' || (arg as { start: boolean }).start === false) throw new Error(secret);
+        const document = {
+          hidden: false, hasFocus: () => true, querySelector: () => ({ value: 12345678, max: 14 }),
+          getElementById: (id: string) => id === 'app'
+            ? { dataset: { state: 'running', phase: secret, variant: secret, volume: '10000' } } : { click() {} },
+        };
+        return runInNewContext('(' + fn.toString() + ')(arg)', { document, arg });
+      },
+    } as unknown as Browser;
+    const failure = await waitForSeries(b, 10000).then(() => '', (error: Error) => error.message);
+    expect(failure).toContain('Сбой WebDriver');
+    expect(failure).not.toMatch(/private|12345678|Превышен предел/);
+  }
+});
+
+test('graphDeadline не нажимает просроченные кнопки и не передаёт произвольные поля', () => {
+  let clicks = 0;
+  const document = {
+    hidden: false, hasFocus: () => true, querySelector: () => ({ max: 14, value: 'private' }),
+    getElementById: (id: string) => id === 'app' ? {
+      dataset: { state: 'interrupted', phase: 'private', variant: 'private', volume: '50000' },
+    } : { click() { clicks++; } },
+  };
+  for (const start of [true, false]) {
+    const arg = { start, pending: false, volume: 50000, until: 600000 };
+    const result = runInNewContext('(' + sampleSeries.toString() + ')(arg)', { document, arg, Date: { now: () => 600001 } });
+    expect(JSON.stringify(result)).not.toContain('private');
+  }
+  expect(clicks).toBe(0);
+});
+
+test('graphDeadline отличает паузу при потере фокуса от работающей сверки', async () => {
+  let elapsed = 0;
+  const b = {
+    async waitUntil(check: () => Promise<boolean>) {
+      elapsed = 450000;
+      await check();
+      elapsed = 600000;
+      await check();
+    },
+    execute(fn: () => unknown, arg: unknown) {
+      const dataset = { state: elapsed ? 'interrupted' : 'running', phase: 'audit', variant: 'A', volume: '50000' };
+      const document = {
+        hidden: false, hasFocus: () => !elapsed, querySelector: () => ({ max: 14, value: 12 }),
+        getElementById: (id: string) => id === 'app' ? { dataset } : { click() {} },
+      };
+      return runInNewContext('(' + fn.toString() + ')(arg)', { document, arg });
+    },
+  } as unknown as Browser;
+  const failure = await waitForSeries(b, 50000, () => elapsed).then(() => '', (error: Error) => error.message);
+  expect(failure).toContain('interrupted, audit A, позиция 12/14, blur');
+  expect(failure).toContain('изменение на 450000 мс');
+  expect(failure).toContain('повторов 0');
+});
+
+// Функция уходит в WebDriver без замыканий. Состояние и нажатие читаем
+// за один запрос. Никакого текста интерфейса или данных самого графа.
+function sampleSeries({ start, pending, volume, until }: {
+  start: boolean; pending: boolean; volume: Volume; until: number;
+}) {
+  const current = () => document.getElementById('app')?.dataset.state ?? '';
+  const click = (id: string) => {
+    const button = document.getElementById(id) as HTMLButtonElement | null;
+    if (!button || button.hidden || button.disabled || Date.now() >= until) return false;
+    button.click();
+    return true;
+  };
+  if (start && !click(volume === 10000 ? 'compare' : 'continue')) return null;
+  const data = document.getElementById('app')?.dataset;
+  if (data?.volume !== String(volume)) return null;
+  const state = current();
+  const progress = document.querySelector('progress');
+  const value = progress?.max === 14 ? progress.value : -1;
+  const focus = document.hidden ? 'hidden' : document.hasFocus() ? 'focused' : 'blur';
+  const phase = data.phase ?? '';
+  const sample = {
+    state: ['running', 'interrupted', 'complete', 'invalid', 'cancelled', 'reset'].includes(state) ? state : '?',
+    phase: ['prepare', 'warmup', 'timed', 'audit', 'manual', 'control'].includes(phase) ? phase : '?',
+    variant: data.variant === 'A' || data.variant === 'B' ? data.variant : '?',
+    position: Number.isInteger(value) && value >= 0 && value <= 14 ? value : -1, focus,
+  };
+  const clicked = !start && state === 'interrupted' && !pending && focus === 'focused' && click('resume');
+  return { ...sample, clicked, pending: (pending || clicked) && current() === 'interrupted' };
+}
+
+async function waitForSeries(b: Browser, volume: Volume, now = () => performance.now()) {
+  const limit = 600_000;
+  const started = now();
+  const elapsed = () => now() - started;
   let resumed = 0;
   let pending = false;
-  // Паузы входят в те же 10 минут. Проверка фокуса и нажатие выполняются за один запрос.
-  await b.waitUntil(async () => {
-    const step = await b.execute((pending) => {
-      const app = document.getElementById('app');
-      const current = app?.dataset.state;
-      if (current !== 'interrupted') return current === 'running' ? 'running' : 'finished';
-      const button = document.getElementById('resume') as HTMLButtonElement | null;
-      if (pending || document.hidden || !document.hasFocus() || !button || button.hidden || button.disabled) return 'wait';
-      button.click();
-      return app?.dataset.state === 'interrupted' ? 'pending' : 'resumed';
-    }, pending);
-    if (step === 'pending' || step === 'resumed') resumed++;
-    if (step !== 'wait') pending = step === 'pending';
-    return step === 'finished';
-  }, { timeout: 600_000, interval: 500, timeoutMsg: 'Превышен предел серии ' + volume });
-  return resumed;
+  let active = true;
+  let expired = false;
+  let last = 'нет ответа';
+  let answered = 0;
+  let changed = 0;
+  let requests = 0;
+  let outcome = 'Сбой WebDriver';
+  let complete = false;
+
+  async function poll(start: boolean) {
+    const remaining = limit - elapsed();
+    if (!active || remaining <= 0) return true;
+    requests++;
+    try {
+      const sample = await b.execute(sampleSeries, { start, pending, volume, until: Date.now() + remaining });
+      const at = elapsed();
+      if (!active || at > limit) return true;
+      if (!sample) {
+        outcome = 'Недопустимое состояние серии';
+        return true;
+      }
+      const { state, phase, variant, focus, position } = sample;
+      // На стороне Node также допускаем лишь известные значения ответа.
+      if (!['running', 'interrupted', 'complete', 'invalid', 'cancelled', 'reset', '?'].includes(state) ||
+          !['prepare', 'warmup', 'timed', 'audit', 'manual', 'control', '?'].includes(phase) ||
+          !['A', 'B', '?'].includes(variant) || !['hidden', 'focused', 'blur'].includes(focus)) return true;
+      // При повторе указатель возвращается, при отказе пропускает вариант.
+      // Это позиция в расписании, а не число успешных попыток.
+      const index = Number.isInteger(position) && position >= 0 && position <= 14 ? position : '?';
+      const label = state + ', ' + phase + ' ' + variant + ', позиция ' + index + '/14, ' + focus;
+      if (label !== last) changed = at;
+      last = label;
+      answered = at;
+      if (sample.clicked === true) resumed++;
+      pending = sample.pending === true;
+      if (state === 'running' || state === 'interrupted') return false;
+      complete = !start && state === 'complete';
+      if (!complete) outcome = 'Недопустимое состояние серии';
+    } catch {
+      // Ошибку драйвера не повторяем автоматически после возможного нажатия.
+      // Не переносим исходное сообщение или стек в диагностику.
+    }
+    return true;
+  }
+
+  async function run() {
+    if (await poll(true) || !active) return;
+    await b.waitUntil(() => poll(false), { timeout: limit, interval: 500 });
+  }
+  // Общий предел включает первый запрос и паузы. waitUntil может принять
+  // поздний ответ и не ограничивает первый ещё не завершившийся запрос.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(() => { expired = true; active = false; resolve(); }, limit);
+  });
+  try {
+    await Promise.race([run(), deadline]);
+  } catch {
+    complete = false;
+  } finally {
+    active = false;
+    clearTimeout(timer);
+  }
+  const total = elapsed();
+  if (expired || total > limit || (!complete && total >= limit)) outcome = 'Превышен предел серии';
+  else if (complete) return resumed;
+  const timing = last === 'нет ответа' ? '' : ', изменение на ' + Math.round(changed) + ' мс, ответ на ' +
+    Math.round(answered) + ' мс, без ответа ' + Math.round(total - answered) + ' мс';
+  const details = last + timing + ', запросов ' + requests + ', повторов ' + resumed;
+  throw new Error(outcome + ' ' + volume + ', время ' + Math.round(total) + ' мс, ' + details);
 }
 
 type ExceptionRow = {
@@ -427,10 +629,6 @@ function validExceptions(rows: ExceptionRow[], resumed: number, disabledB: boole
 }
 
 async function compare(b: Browser, volume: Volume) {
-  await click(b, volume === 10000 ? '#compare' : '#continue');
-  const start = await state(b);
-  expect(start.volume).toBe(volume);
-  expect(['running', 'interrupted']).toContain(start.state);
   const resumed = await waitForSeries(b, volume);
   const result = await state(b);
   expect(result).toMatchObject({ volume, state: 'complete', phase: 'manual', variant: 'A', nodes: volume });

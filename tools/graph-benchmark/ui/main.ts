@@ -4,7 +4,7 @@ import { createCanvasRenderer } from './canvas.ts';
 import { bindControls, defaultView } from './controls.ts';
 import { FONT, makeFrame, type Area, type Frame, type Theme, type View } from './frame.ts';
 import { item } from './item.ts';
-import { drawLabels } from './labels.ts';
+import { drawLabels, makeManualFrame } from './labels.ts';
 import { summarize, type Metrics, type Variant } from './measure.ts';
 import { controlScene, makeScene, type Scene, type Volume } from './scene.ts';
 import { applyAction, steps } from './scenario.ts';
@@ -82,7 +82,8 @@ function areaInfo(area:Area) {
   return area.width + ' × ' + area.height + ' px · ' + Math.round(area.dpr * 100) + ' % · ' + themeName(area.theme);
 }
 
-function surface(stage:HTMLElement, variant:Variant, fail:(reason:string) => void, invalid:(reason:string) => void) {
+function surface(stage:HTMLElement, variant:Variant, fail:(reason:string) => void, invalid:(reason:string) => void,
+  compose = makeFrame) {
   const canvas = document.createElement('canvas');
   const overlay = document.createElement('canvas');
   overlay.className = 'labels';
@@ -115,7 +116,7 @@ function surface(stage:HTMLElement, variant:Variant, fail:(reason:string) => voi
     draw(scene:Scene, view:View, replay:boolean) {
       if (!active) return;
       ctx.font = FONT;
-      const frame = makeFrame(scene,view,measure);
+      const frame = compose(scene,view,measure);
       const audit = replay ? auditFrame(frame) : undefined;
       renderer.draw(frame,audit);
       if (!active) return;
@@ -335,8 +336,15 @@ export function mount(root:HTMLElement): () => void {
       selected:frame.selected ?? '',zoom:view.zoom,frame:++manualFrame});
     byId('counts').textContent = quantity(frame.nodes.length,'узел','узла','узлов') + ' · ' +
       quantity(frame.edges.length/2,'связь','связи','связей');
-    byId('selection').textContent = frame.selected === null ? '' : item(scene.names,frame.selected) +
-      ' · ' + quantity(item(scene.degree,frame.selected),'сосед','соседа','соседей');
+    let selection = '';
+    if (frame.selected !== null) {
+      const total = item(scene.degree,frame.selected);
+      // В маске подсвечены соседи и сам выбранный узел.
+      const visible = view.filter === 'all' || !total ? '' :
+        count(frame.nodes.reduce((sum,id) => sum + item(frame.highlighted,id),0) - 1) + ' из ';
+      selection = item(scene.names,frame.selected) + ' · ' + visible + quantity(total,'сосед','соседа','соседей');
+    }
+    byId('selection').textContent = selection;
     byId('zoom').textContent = Math.round(view.zoom*100) + ' %';
   }
 
@@ -374,7 +382,7 @@ export function mount(root:HTMLElement): () => void {
     const chosen = variant;
     try {
       if (!sample) {
-        const fresh = surface(stage, chosen, (reason) => reject(chosen, reason), manualInvalid);
+        const fresh = surface(stage, chosen, (reason) => reject(chosen, reason), manualInvalid, makeManualFrame);
         if (failures.has(chosen)) { fresh.dispose(); return; }
         sample = fresh;
       }

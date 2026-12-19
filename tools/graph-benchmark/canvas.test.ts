@@ -2,7 +2,8 @@ import { expect, it } from 'vitest';
 import { auditFrame } from './ui/audit.ts';
 import { createCanvasRenderer } from './ui/canvas.ts';
 import { initialView, makeFrame, type Frame } from './ui/frame.ts';
-import { drawLabels } from './ui/labels.ts';
+import { item } from './ui/item.ts';
+import { drawLabels, makeManualFrame } from './ui/labels.ts';
 import { applyAction } from './ui/scenario.ts';
 import { controlScene, makeScene } from './ui/scene.ts';
 
@@ -84,6 +85,73 @@ it('canvasDrawsWholeFrame', () => {
   expect(count(graph.strokes, frame.palette.edge)).toBe(39001);
   expect(graph.strokes[0]?.width).toBe(0.75);
   expect(frame.palette.nodes.map(color => count(graph.fills, color))).toEqual([2500,500,7000]);
+});
+
+it.each([10000, 50000] as const)('подложки оставляют видимой подсветку при наведении · %i', n => {
+  const scene = makeScene(n);
+  for (const [w, h] of [[960, 540], [929, 432]] as const) {
+    const start = initialView(w,h);
+    const hover = applyAction(scene,start,{type:'move', x:w/2, y:h/2});
+    const frame = makeManualFrame(scene,hover,measure);
+    const normal = makeFrame(scene,hover,measure);
+    expect(frame.selected).toBe(0);
+    expect(frame.labels[0]?.id).toBe(0);
+    expect(frame.labels.length).toBeLessThanOrEqual(24);
+    if (n === 50000) expect(frame.labels).toHaveLength(24);
+    expect(frame.labels.map(l => l.id)).toEqual(normal.labels.map(l => l.id)
+      .filter(id => frame.labels.some(l => l.id === id)));
+    const layer = recorder();
+    drawLabels(layer.context,frame);
+    const covered = frame.nodes.filter(id => frame.highlighted[id] && layer.rectangles.some(box => {
+      const x = item(frame.x,id), y = item(frame.y,id), r = item(frame.radius,id);
+      return x+r > box.x && x-r < box.x+box.width && y+r > box.y && y-r < box.y+box.height;
+    }));
+    expect(covered.length).toBe(0);
+    expect(makeManualFrame(scene,applyAction(scene,hover,{type:'leave'}),measure).labels)
+      .toEqual(makeFrame(scene,start,measure).labels);
+  }
+});
+
+it.each([10000, 50000] as const)('при перетаскивании к границе не закрывает пучок связей · %i', n => {
+  const scene = makeScene(n);
+  const down = applyAction(scene,initialView(960,540,1.25,'dark'),{type:'down',x:480,y:270});
+  for (const [x,y] of [[480,1],[480,539],[1,270],[959,270],[1,1],[959,1],[1,539],[959,539]] as const) {
+    const frame = makeManualFrame(scene,applyAction(scene,down,{type:'move',x,y}),measure);
+    const selected = item(frame.labels,0);
+    expect(selected.id).toBe(0);
+    expect(frame.highlighted.filter(Boolean)).toHaveLength(1010);
+    for (const [i,a] of frame.labels.entries()) {
+      expect(a.x >= 0 && a.y >= 0 && a.x+a.width <= frame.width && a.y+a.height <= frame.height).toBe(true);
+      for (const b of frame.labels.slice(i+1)) {
+        expect(a.x+a.width+2 <= b.x || b.x+b.width+2 <= a.x ||
+          a.y+a.height <= b.y || b.y+b.height <= a.y).toBe(true);
+      }
+    }
+    // У края надпись узла 0 по центру на лучах к соседям может скрыть все 1 009 связей.
+    const samples = Array.from({length:501}, (_,i) => i / 500);
+    const hits = frame.nodes.filter(id => frame.highlighted[id] && samples.some(t => {
+      const px = x + (item(frame.x,id)-x)*t, py = y + (item(frame.y,id)-y)*t;
+      return px >= selected.x-2 && px <= selected.x+selected.width+2 &&
+        py >= selected.y-1 && py <= selected.y+selected.height+1;
+    }));
+    if (x === 480 || y === 270 || n === 50000) expect(hits.length).toBe(0);
+    else expect(hits.length).toBeLessThan(1009);
+    if (x !== 480 && y !== 270) {
+      const cx = selected.x+selected.width/2, cy = selected.y+selected.height/2;
+      const distance = (id:number) => (cx-item(frame.x,id))**2 + (cy-item(frame.y,id))**2;
+      const target = distance(0);
+      expect(frame.nodes.some(id => id !== 0 && distance(id) <= target)).toBe(false);
+    }
+  }
+  for (const factor of [4,8,16]) {
+    const zoom = applyAction(scene,down,{type:'zoom',x:480,y:270,factor});
+    const frame = makeManualFrame(scene,zoom,measure);
+    const a = item(frame.labels,0);
+    expect(a.id).toBe(0);
+    expect(frame.nodes.some(id => frame.highlighted[id] && item(frame.x,id) >= a.x-1 &&
+      item(frame.x,id) <= a.x+a.width+1 && item(frame.y,id) >= a.y && item(frame.y,id) <= a.y+a.height))
+      .toBe(false);
+  }
 });
 
 it('emptyThenRestore', () => {

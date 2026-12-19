@@ -329,7 +329,12 @@ it('unavailableB', () => {
   fireEvent.pointerMove(el('#stage'),{clientX:400,clientY:250});
   expect(el('#selection').textContent).toContain('1 009 соседей');
   expect(root.textContent).toContain('Запас не проверен');
-  el('[data-filter="search"]').click();
+  for (const [filter,visible] of [['tag',253],['attachment',103],['search',3]] as const) {
+    el('[data-filter="' + filter + '"]').click();
+    expect(el('#selection').textContent).toBe('');
+    fireEvent.pointerMove(el('#stage'),{clientX:400,clientY:250});
+    expect.soft(el('#selection').textContent).toBe('Узел 0 · ' + visible + ' из 1 009 соседей');
+  }
   expect(el('#stage').dataset.nodes).toBe('51');
   expect(el('#counts').textContent).toBe('51 узел · 147 связей');
   el('[data-filter="empty"]').click();
