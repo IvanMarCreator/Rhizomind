@@ -122,6 +122,9 @@ function surface(stage:HTMLElement, variant:Variant, fail:(reason:string) => voi
       drawLabels(ctx,frame,audit);
       return {frame, hash:audit?.finish()};
     },
+    present(frame:Frame) {
+      if (active) renderer.draw(frame);
+    },
     dispose() {
       active = false;
       overlay.removeEventListener('contextlost',lostLabels);
@@ -259,6 +262,7 @@ export function mount(root:HTMLElement): () => void {
   let scene = controlScene();
   let sample: ReturnType<typeof surface> | undefined;
   let manualFrame = 0;
+  let presentation: {frame: Frame; cancel: () => void} | undefined;
   let lostFocus = false;
   let failures = new Map<Variant,string>();
   let run: Run | undefined;
@@ -308,6 +312,8 @@ export function mount(root:HTMLElement): () => void {
   }
 
   function closeSample() {
+    presentation?.cancel();
+    presentation = undefined;
     sample?.dispose();
     sample = undefined;
   }
@@ -334,6 +340,33 @@ export function mount(root:HTMLElement): () => void {
     byId('zoom').textContent = Math.round(view.zoom*100) + ' %';
   }
 
+  // На WebKitGTK слой WebGL может оставаться на предыдущем кадре до следующей
+  // отправки. Только в ручном режиме один раз повторяем последний готовый кадр,
+  // если за полный интервал между двумя вызовами rAF не было нового ввода.
+  function presentLast(layer: ReturnType<typeof surface>, frame: Frame) {
+    if (presentation) {
+      presentation.frame = frame;
+      return;
+    }
+    let seen = -1;
+    const pending = {frame, cancel:browserClock.frame(check)};
+    presentation = pending;
+    function check() {
+      if (presentation !== pending || sample !== layer || busy() || removed) return;
+      if (seen !== manualFrame) {
+        seen = manualFrame;
+        pending.cancel = browserClock.frame(check);
+        return;
+      }
+      presentation = undefined;
+      try {
+        layer.present(pending.frame);
+      } catch (error) {
+        manualInvalid(error instanceof Error ? error.message : 'Недоступна контрольная сцена');
+      }
+    }
+  }
+
   function manual(next: View) {
     const dpr = window.devicePixelRatio;
     view = next.dpr === dpr ? next : {...next,dpr};
@@ -346,7 +379,10 @@ export function mount(root:HTMLElement): () => void {
         sample = fresh;
       }
       const painted = sample.draw(scene,view,false);
-      if (painted) showNumbers(painted.frame);
+      if (painted) {
+        showNumbers(painted.frame);
+        if (chosen === 'B') presentLast(sample,painted.frame);
+      }
     } catch (error) {
       manualInvalid(error instanceof Error ? error.message : 'Недоступна контрольная сцена');
     }

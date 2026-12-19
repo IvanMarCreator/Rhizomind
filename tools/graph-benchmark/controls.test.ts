@@ -13,6 +13,7 @@ import { item } from './ui/item.ts';
 
 const devices = vi.hoisted(() => ({
   unavailable: new Set<string>(), omit: false, attempts: [] as string[], font: '', loss: () => {},
+  submit: (_variant: string, _frame: Frame) => {},
 }));
 
 // В jsdom нет графического устройства. Модель, управление, таймеры, проверка
@@ -25,6 +26,7 @@ function factory(variant: string) {
     return {
       dispose() {},
       draw(frame: Frame, audit?: Audit) {
+        devices.submit(variant, frame);
         if (!audit) return;
         for (const id of frame.nodes) audit.node(id);
         for (let i = devices.omit ? 2 : 0; i < frame.edges.length; i += 2) {
@@ -96,6 +98,66 @@ afterEach(() => {
   root.remove();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it('manualWebGLFrame показывает последний кадр без нового ввода и без цикла отрисовки', () => {
+  // Представление отстаёт на одну отправку. События управления и оба такта настоящей очереди независимы.
+  const lag: { shown?: Frame; pending?: Frame } = {};
+  const submit = vi.spyOn(devices,'submit').mockImplementation((variant,frame) => {
+    if (variant !== 'B') return;
+    if (lag.pending) lag.shown = lag.pending;
+    lag.pending = frame;
+  });
+  const stage = el('#stage');
+  expect(queue.size).toBe(0);
+  button('variant-B').click();
+  const hover = () => stage.dispatchEvent(Object.assign(new Event('pointermove'),{clientX:400,clientY:250,buttons:0}));
+  hover();
+  expect(lag.shown?.selected).toBeNull();
+  expect(lag.pending?.selected).toBe(0);
+  const number = stage.dataset.frame;
+  for (let i = 0; i < 2 && queue.size; i++) tick();
+  expect(lag.shown?.selected).toBe(0);
+  expect(lag.shown).toBe(lag.pending);
+  expect(stage.dataset.frame).toBe(number);
+  expect(submit).toHaveBeenCalledTimes(3);
+  expect(queue.size).toBe(0);
+
+  // Пока меняется кадр, на каждом такте только одна отправка от самого ввода.
+  submit.mockClear();
+  for (let i = 0; i < 6; i++) {
+    if (i % 2) hover();
+    else fireEvent.pointerLeave(stage);
+    expect(queue.size).toBe(1);
+    tick();
+    expect(submit).toHaveBeenCalledTimes(i+1);
+  }
+  fireEvent.pointerLeave(stage);
+  button('theme').click();
+  expect(queue.size).toBe(1);
+  tick();
+  tick();
+  expect(submit).toHaveBeenCalledTimes(9);
+  expect(lag.shown).toBe(lag.pending);
+  expect(lag.shown).toMatchObject({selected:null,theme:'dark'});
+  expect(queue.size).toBe(0);
+});
+
+it.each(['смена варианта','потеря контекста','начало серии','выход'])('manualWebGLFrame отмена — %s', (action) => {
+  const submit = vi.spyOn(devices,'submit');
+  button('variant-B').click();
+  expect(queue.size).toBe(1);
+  tick();
+  const stale = item([...queue],0);
+  if (action === 'смена варианта') button('variant-A').click();
+  if (action === 'потеря контекста') devices.loss();
+  if (action === 'начало серии') button('compare').click();
+  if (action === 'выход') dispose();
+  expect(queue.has(stale)).toBe(false);
+  submit.mockClear();
+  stale();
+  expect(submit).not.toHaveBeenCalled();
+  expect(queue.size).toBe(action === 'начало серии' ? 1 : 0);
 });
 
 it('keyboardRunAndCancel', () => {
