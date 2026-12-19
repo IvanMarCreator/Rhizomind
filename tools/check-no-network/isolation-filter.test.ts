@@ -15,8 +15,11 @@ interface IpcMessage {
 }
 type Hook = (message: IpcMessage) => IpcMessage;
 
+const root = path.resolve(import.meta.dirname, '../..');
+const filterScript = path.join(root, 'src-isolation', 'index.js');
+
 function loadHook(): Hook {
-  const code = readFileSync(path.join(import.meta.dirname, 'index.js'), 'utf8');
+  const code = readFileSync(filterScript, 'utf8');
   const window: { __TAURI_ISOLATION_HOOK__?: Hook } = {};
   vm.runInNewContext(code, { window });
   if (typeof window.__TAURI_ISOLATION_HOOK__ !== 'function') throw new Error('хук не задан');
@@ -25,7 +28,7 @@ function loadHook(): Hook {
 
 /** Команды ядра API v1 из единственного списка `src-tauri/src/commands/list.rs`. */
 function coreCommands(): string[] {
-  const list = readFileSync(path.join(import.meta.dirname, '..', 'src-tauri', 'src', 'commands', 'list.rs'), 'utf8');
+  const list = readFileSync(path.join(root, 'src-tauri', 'src', 'commands', 'list.rs'), 'utf8');
   const body = /\$callback!\(([\s\S]*?)\)/.exec(list)?.[1];
   if (body === undefined) throw new Error('в list.rs не найден список команд');
   return body
@@ -39,7 +42,7 @@ function coreCommands(): string[] {
 
 /** Литерал OWN_COMMANDS из кода фильтра — чтобы сверить список целиком. */
 function ownCommandsInFilter(): string[] {
-  const code = readFileSync(path.join(import.meta.dirname, 'index.js'), 'utf8');
+  const code = readFileSync(filterScript, 'utf8');
   const literal = /var OWN_COMMANDS = Object\.freeze\(\[([\s\S]*?)\]\)/.exec(code)?.[1];
   if (literal === undefined) throw new Error('в index.js не найден OWN_COMMANDS');
   return [...literal.matchAll(/'([^']*)'/g)].map((m) => m[1] as string);
@@ -47,7 +50,7 @@ function ownCommandsInFilter(): string[] {
 
 /** Имена событий ядра из `src-tauri/src/commands/events.rs` (модуль `event`). */
 function coreEvents(): string[] {
-  const code = readFileSync(path.join(import.meta.dirname, '..', 'src-tauri', 'src', 'commands', 'events.rs'), 'utf8');
+  const code = readFileSync(path.join(root, 'src-tauri', 'src', 'commands', 'events.rs'), 'utf8');
   const module = /pub mod event \{([\s\S]*?)\n\}/.exec(code)?.[1];
   if (module === undefined) throw new Error('в events.rs не найден модуль event');
   return [...module.matchAll(/pub const \w+: &str = "([^"]+)";/g)].map((m) => m[1] as string);
@@ -55,7 +58,7 @@ function coreEvents(): string[] {
 
 /** Литерал CORE_EVENTS из кода фильтра. */
 function eventsInFilter(): string[] {
-  const code = readFileSync(path.join(import.meta.dirname, 'index.js'), 'utf8');
+  const code = readFileSync(filterScript, 'utf8');
   const literal = /var CORE_EVENTS = Object\.freeze\(\[([\s\S]*?)\]\)/.exec(code)?.[1];
   if (literal === undefined) throw new Error('в index.js не найден CORE_EVENTS');
   return [...literal.matchAll(/'([^']*)'/g)].map((m) => m[1] as string);
@@ -195,7 +198,7 @@ describe('фильтр изолированного iframe', () => {
   });
 
   it('список разрешённых нельзя изменить извне', () => {
-    const code = readFileSync(path.join(import.meta.dirname, 'index.js'), 'utf8');
+    const code = readFileSync(filterScript, 'utf8');
     expect(code).toContain('Object.freeze');
     expect(code).not.toMatch(/\bimport\b|\bexport\b/);
   });

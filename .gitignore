@@ -33,10 +33,15 @@ coverage/
 test-results/
 playwright-report/
 
+# Временные профили и снимки реестра при проверке стенда графа
+/scratchpad/graph04-tools/
+
 # Tauri
 src-tauri/target/
 src-tauri/gen/
 src-tauri/target-e2e/
+src-tauri/target-graph/
+src-tauri/target-graph-e2e/
 
 # Непринятые снимки insta
 *.snap.new
