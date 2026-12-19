@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
+import { inflateSync } from 'node:zlib';
 import { expect, test } from 'vitest';
 import { assertGraphBinary, assertResources, checkedManifest, resources } from '../../tools/graph-benchmark/package.ts';
 import { makeScene, type Volume } from '../../tools/graph-benchmark/ui/scene.ts';
@@ -124,6 +125,72 @@ test('graphFrameReady ждёт нужного кадра в каждой тем�
   expect(frameReady({ ...cleared, nodes: 0, edges: 0 }, 'dark', 'A', 3, '', 0, 0)).toBe(true);
 });
 
+type Stage = { left: number; top: number; right: number; bottom: number };
+
+test('graphFramePixels отклоняет прошлый слой графа при готовых счётчиках и смене темы', () => {
+  // PNG 4×1. Холст занимает два средних пикселя. Цвета по краям относятся к интерфейсу.
+  const stage = { left: 0.25, top: 0, right: 0.75, bottom: 1 };
+  const cleared = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAIAAAB2XpiaAAAAFUlEQVR4nGPY78Dx6/efpJLu/Q4cAC0YBmEqWHoWAAAAAElFTkSuQmCC';
+  const highlighted = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAIAAAB2XpiaAAAAFUlEQVR4nGNIKun+9fvPfgeOpJJuAC8IBrtOA8RSAAAAAElFTkSuQmCC';
+  const light = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAIAAAB2XpiaAAAAFklEQVR4nGPY78Dx6/efX7//7HfgAAA1DwfxoDhF7AAAAABJRU5ErkJggg==';
+  const dark = 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAIAAAB2XpiaAAAAFUlEQVR4nGP4vyVURFpNRFrt/5ZQAB/2BLsVM8WJAAAAAElFTkSuQmCC';
+  const visible = (png: string, theme = 'light') => framePixels(Buffer.from(png, 'base64'), stage, theme);
+  expect(visible(cleared)).toBe('cleared');
+  expect(visible(highlighted)).toBe('highlight');
+  expect(visible(light)).toBe('empty');
+  expect(visible(dark)).toBe('wrong');
+  expect(visible(dark, 'dark')).toBe('empty');
+  expect(visible(light, 'dark')).toBe('wrong');
+});
+
+// Смотрим именно PNG WebDriver, не холст и не состояние WebGL.
+// Снимки обеих ОС — RGB/RGBA 8 бит без чересстрочной развёртки.
+function framePixels(png: Buffer, stage: Stage, theme: string) {
+  const w = png.readUInt32BE(16), h = png.readUInt32BE(20);
+  const bytes = png[25] === 2 ? 3 : png[25] === 6 ? 4 : 0;
+  if (!w || !h || w * h > 32_000_000 || !bytes || png[24] !== 8 || png[28] !== 0) throw new Error('Формат снимка');
+  const chunks: Buffer[] = [];
+  for (let i = 8; i < png.length; i += 12 + png.readUInt32BE(i)) {
+    if (png.toString('ascii', i + 4, i + 8) === 'IDAT') chunks.push(png.subarray(i + 8, i + 8 + png.readUInt32BE(i)));
+  }
+  const stride = w * bytes + 1;
+  const data = inflateSync(Buffer.concat(chunks), { maxOutputLength: stride * h });
+  if (data.length !== stride * h) throw new Error('Неполный снимок');
+  const left = Math.ceil(stage.left * w), right = Math.floor(stage.right * w);
+  const top = Math.ceil(stage.top * h), bottom = Math.floor(stage.bottom * h);
+  if (left < 0 || top < 0 || right > w || bottom > h || right <= left || bottom <= top) return 'wrong';
+  const background = theme === 'dark' ? 0x141b26 : 0xfafbfc;
+  const accent = theme === 'dark' ? 0xffb455 : 0xbf4008;
+  const node = theme === 'dark' ? 0x8d9fb4 : 0x62748b;
+  let paper = 0, highlights = 0, nodes = 0;
+  for (let y = 0; y < bottom; y++) {
+    const start = y * stride, filter = data.readUInt8(start);
+    if (filter > 4) throw new Error('Фильтр PNG');
+    // Обращаем фильтр строки до правого края сцены, включая предшествующие строки.
+    for (let i = start + 1; filter && i <= start + right * bytes; i++) {
+      const a = i > start + bytes ? data.readUInt8(i - bytes) : 0;
+      const b = y ? data.readUInt8(i - stride) : 0;
+      let delta = filter === 1 ? a : filter === 2 ? b : (a + b) >> 1;
+      if (filter === 4) {
+        const c = y && i > start + bytes ? data.readUInt8(i - stride - bytes) : 0;
+        const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
+        delta = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      data[i] = data.readUInt8(i) + delta;
+    }
+    if (y < top) continue;
+    for (let x = left; x < right; x++) {
+      const rgb = data.readUIntBE(start + 1 + x * bytes, 3);
+      if (rgb === background) paper++;
+      if (rgb === accent) highlights++;
+      if (rgb === node) nodes++;
+    }
+  }
+  if (paper === (bottom - top) * (right - left)) return 'empty';
+  if (!paper) return 'wrong';
+  return highlights ? 'highlight' : nodes ? 'cleared' : 'wrong';
+}
+
 async function pictures(b: Browser, name: string, variant: 'A' | 'B') {
   await b.execute(() => document.getElementById('stage')?.scrollIntoView({ block: 'center' }));
   const { nodes, edges } = await state(b);
@@ -139,12 +206,36 @@ async function pictures(b: Browser, name: string, variant: 'A' | 'B') {
     async function capture(label: string, selected: string, minFrame: number) {
       const ready = async () => frameReady(await state(b), theme, variant, minFrame, selected, nodes, edges);
       await b.waitUntil(ready, { timeout: 10_000, interval: 100 });
-      // Дождаться показа нового кадра, включая слой подписей.
       await b.execute(() => new Promise<void>((done) => {
         requestAnimationFrame(() => requestAnimationFrame(() => done()));
       }));
       expect(await ready()).toBe(true);
-      await saveScreenshot(b, path.join('graph', [label, variant, theme].join('-')));
+      // Два rAF не гарантируют, что слой WebGL уже попал в снимок WebDriver.
+      const stage = await b.execute(() => {
+        const rect = document.getElementById('stage')?.getBoundingClientRect();
+        if (!rect) throw new Error('Нет сцены');
+        // Оставить за краем проверки рамку фокуса. PNG может быть в физических пикселях.
+        return { left: (rect.left + 6) / innerWidth, right: (rect.right - 6) / innerWidth,
+          top: (rect.top + 6) / innerHeight, bottom: (rect.bottom - 6) / innerHeight };
+      });
+      const expected = nodes === 0 ? 'empty' : selected === '0' ? 'highlight' : 'cleared';
+      const file = path.join('graph', [label, variant, theme].join('-'));
+      let first: Buffer | undefined, initial = '', last = '', count = 0;
+      try {
+        await b.waitUntil(async () => {
+          // Повторяем только захват. Последний PNG остаётся под штатным именем даже при отказе.
+          const png = readFileSync(await saveScreenshot(b, file));
+          last = framePixels(png, stage, theme);
+          if (++count === 1) { first = png; initial = last; }
+          return last === expected;
+        }, { timeout: 10_000, interval: 100, timeoutMsg: 'Слой графа не обновился' });
+      } catch (error) {
+        if (first) writeFileSync(path.join(SCREENSHOT_DIR, file + '-first-' + process.platform + '.png'), first);
+        throw error;
+      } finally {
+        if (count > 1 || last !== expected) console.warn('Кадры графа', { label, variant, theme, count, initial, last });
+      }
+      expect(await ready()).toBe(true);
     }
 
     const painted = await state(b);
@@ -211,15 +302,148 @@ async function movements(b: Browser) {
   expect(await state(b)).toMatchObject({ zoom: 1, selected: '' });
 }
 
+test('graphResume ждёт возвращения фокуса и повторяет пару один раз на прерывание', async () => {
+  const samples = ['running', 'blur', 'hidden', 'disabled', 'hidden-button', 'interrupted', 'interrupted',
+    'running', 'interrupted', 'running', 'complete'];
+  const clicks: number[] = [];
+  let index = 0;
+  const b = {
+    async waitUntil(check: () => Promise<boolean>, options: { timeout: number; interval: number }) {
+      expect(options).toMatchObject({ timeout: 600_000, interval: 500 });
+      while (index < samples.length) {
+        if (await check()) return;
+        index++;
+      }
+      throw new Error('Серия не завершена');
+    },
+    execute(fn: () => unknown, arg: unknown) {
+      const sample = samples[index];
+      const app = { dataset: { state: sample === 'running' || sample === 'complete' ? sample : 'interrupted' } };
+      const resume = { hidden: sample === 'hidden-button', disabled: sample === 'disabled', click: () => clicks.push(index) };
+      const document = {
+        hidden: sample === 'hidden', hasFocus: () => sample !== 'blur',
+        getElementById: (id: string) => id === 'app' ? app : id === 'resume' ? resume : null,
+      };
+      return runInNewContext(`(${fn.toString()})(arg)`, { document, arg });
+    },
+  } as unknown as Browser;
+  const resumed = await waitForSeries(b, 50000);
+  expect(index).toBe(samples.length - 1);
+  expect(clicks).toEqual([5, 8]);
+  expect(resumed).toBe(2);
+});
+
+async function waitForSeries(b: Browser, volume: Volume) {
+  let resumed = 0;
+  let pending = false;
+  // Паузы входят в те же 10 минут. Проверка фокуса и нажатие выполняются за один запрос.
+  await b.waitUntil(async () => {
+    const step = await b.execute((pending) => {
+      const app = document.getElementById('app');
+      const current = app?.dataset.state;
+      if (current !== 'interrupted') return current === 'running' ? 'running' : 'finished';
+      const button = document.getElementById('resume') as HTMLButtonElement | null;
+      if (pending || document.hidden || !document.hasFocus() || !button || button.hidden || button.disabled) return 'wait';
+      button.click();
+      return app?.dataset.state === 'interrupted' ? 'pending' : 'resumed';
+    }, pending);
+    if (step === 'pending' || step === 'resumed') resumed++;
+    if (step !== 'wait') pending = step === 'pending';
+    return step === 'finished';
+  }, { timeout: 600_000, interval: 500, timeoutMsg: 'Превышен предел серии ' + volume });
+  return resumed;
+}
+
+type ExceptionRow = {
+  result: string | undefined; variant: string | undefined; phase: string | undefined;
+  stage: string | undefined; order: string | undefined; status: string | undefined;
+  reason: string | undefined; columns: number; span: number | undefined;
+};
+
+test('graphResume требует строку прерывания без замеров и не скрывает сбои', () => {
+  const partial = { result: 'interrupted', variant: 'A', phase: 'warmup', stage: 'Прогрев', order: '1',
+    columns: 5, span: 8, status: 'Прервано · 43/251', reason: 'Окно скрыто или потеряло фокус' };
+  const failure = { ...partial, result: 'failed', variant: 'B', order: '2',
+    status: 'Ошибка · 0/251', reason: 'WebGL 2 недоступен' };
+  expect(validExceptions([partial], 1, false)).toBe(true);
+  expect(validExceptions([failure], 0, true)).toBe(true);
+  expect(validExceptions([{ ...failure, status: 'Прервано · 251/251' }], 0, true)).toBe(false);
+  expect(validExceptions([failure], 0, false)).toBe(false);
+  expect(validExceptions([], 1, false)).toBe(false);
+  expect(validExceptions([{ ...partial, columns: 12 }], 1, false)).toBe(false);
+  expect(validExceptions([{ ...partial, reason: 'Всего 100 мс' }], 1, false)).toBe(false);
+  for (const result of ['reset', 'cancelled', 'invalid', 'failed']) {
+    expect(validExceptions([partial, { ...partial, result }], 1, false)).toBe(false);
+  }
+});
+
+test('graphResume связывает прерванные строки по этапу, номеру пары и порядку', () => {
+  const first = { result: 'interrupted', variant: 'B', phase: 'timed', stage: 'Пара 2 из 5', order: '1',
+    columns: 5, span: 8, status: 'Прервано · 251/251', reason: 'Всего 2000,000 мс' };
+  const second = { ...first, variant: 'A', order: '2', status: 'Прервано · 12/251', reason: 'Окно скрыто или потеряло фокус' };
+  expect(validExceptions([first, second], 1, false)).toBe(true);
+  expect(validExceptions([{ ...first, stage: 'Пара 4 из 5' }, second], 1, false)).toBe(false);
+  expect(validExceptions([first, { ...second, phase: 'audit' }], 1, false)).toBe(false);
+  expect(validExceptions([first, { ...second, order: '1' }], 1, false)).toBe(false);
+  expect(validExceptions([first], 0, false)).toBe(false);
+  expect(validExceptions([second], 1, false)).toBe(false);
+  const unavailable = { ...first, result: 'failed', status: 'Ошибка · 0/251', reason: 'WebGL 2 недоступен' };
+  expect(validExceptions([unavailable, second], 1, true)).toBe(true);
+});
+
+function validExceptions(rows: ExceptionRow[], resumed: number, disabledB: boolean) {
+  let interruptions = 0;
+  let previous: ExceptionRow | undefined;
+  let failedB = false;
+  for (const row of rows) {
+    if (row.columns !== 5 || row.span !== 8 || (row.variant !== 'A' && row.variant !== 'B')) return false;
+    const pair = /^Пара ([1-5]) из 5$/.exec(row.stage ?? '');
+    const phase = pair ? 'timed' : row.stage === 'Прогрев' ? 'warmup' : row.stage === 'Сверка' ? 'audit' : '';
+    if (!phase || row.phase !== phase) return false;
+    const first = pair && Number(pair[1]) % 2 === 0 ? 'B' : 'A';
+    if (row.order !== (row.variant === first ? '1' : '2')) return false;
+    if (row.variant === 'B' && failedB) return false;
+    if (row.result === 'failed') {
+      if (previous || row.variant !== 'B' || !disabledB || row.status !== 'Ошибка · 0/251' || row.reason !== 'WebGL 2 недоступен') return false;
+      failedB = true;
+      continue;
+    }
+    if (row.result !== 'interrupted') return false;
+    // У прерванного второго варианта уже завершённая первая строка той же пары исключается из зачёта.
+    if (row.status === 'Прервано · 251/251') {
+      if (previous || row.order !== '1') return false;
+      previous = row;
+      continue;
+    }
+    if (previous) {
+      if (row.order !== '2' || row.stage !== previous.stage || row.variant === previous.variant) return false;
+    } else if (row.order !== '1' && !failedB) return false;
+    const count = /^Прервано · (\d+)\/251$/.exec(row.status ?? '');
+    if (!count || Number(count[1]) >= 251 || row.reason !== 'Окно скрыто или потеряло фокус') return false;
+    interruptions++;
+    previous = undefined;
+  }
+  return !previous && failedB === disabledB && interruptions === resumed;
+}
+
 async function compare(b: Browser, volume: Volume) {
   await click(b, volume === 10000 ? '#compare' : '#continue');
-  expect(await state(b)).toMatchObject({ volume, state: 'running' });
-  // Короткими запросами читаем только состояние. На каждую серию до 10 минут.
-  await b.waitUntil(async () => await b.execute(() => document.getElementById('app')?.dataset.state !== 'running'),
-    { timeout: 600_000, interval: 500, timeoutMsg: 'Превышен предел серии ' + volume });
+  const start = await state(b);
+  expect(start.volume).toBe(volume);
+  expect(['running', 'interrupted']).toContain(start.state);
+  const resumed = await waitForSeries(b, volume);
   const result = await state(b);
   expect(result).toMatchObject({ volume, state: 'complete', phase: 'manual', variant: 'A', nodes: volume });
   const report = '#report-' + volume;
+  const exceptions = await b.execute((selector) => Array.from(
+    document.querySelectorAll<HTMLTableRowElement>(selector + ' tbody tr:not([data-result=ok])'),
+    (row) => ({
+      result: row.dataset.result, variant: row.dataset.variant, phase: row.dataset.phase,
+      stage: row.cells[0]?.textContent, order: row.cells[1]?.textContent, status: row.cells[3]?.textContent,
+      reason: row.cells[4]?.textContent, columns: row.cells.length, span: row.cells[4]?.colSpan,
+    }),
+  ), report);
+  expect(validExceptions(exceptions, resumed, result.disabledB === true), 'Прерывания и отказы в сводке').toBe(true);
   const graph = makeScene(volume);
   for (const variant of ['A', 'B'] as const) {
     const rows = report + ' tbody tr[data-variant=' + variant + ']';

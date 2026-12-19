@@ -26,6 +26,29 @@ test('graphTrace не разрешает запись списка хранил�
   expect(known('Microsoft/OneAuth/accounts/abcd', true)).toBe(false);
 });
 
+test('graphTrace сообщает только фиксированные категории и числа неучтённых изменений', () => {
+  const local = path.resolve('private-user', 'local');
+  const temp = path.join(local, 'temp');
+  const current = path.join(temp, 'rhizomind-webview-17-0123456789abcdef');
+  const secret = path.join(local, 'Rhizomind', 'private-name.secret');
+  const recent = path.resolve('private-user', 'roaming', 'Microsoft', 'Windows', 'Recent', 'private-link');
+  const before: Snapshot = new Map([[secret, 'old-stamp'], [recent, 'private-stamp']]);
+  const during: Snapshot = new Map([
+    [secret, 'new-stamp'], [path.join(current, 'private-cache'), 'private-stamp'],
+    [path.join(temp, 'private-A.secret'), 'private-stamp'], [path.join(temp, 'private-B.data'), 'private-stamp'],
+    [path.join(temp, 'private-dir') + path.sep, 'dir'],
+    [path.join(local, 'D3DSCache/1234567890abcdef/shader.bin'), 'accounted'],
+  ]);
+  expect(() => checkFiles(before, during, local, temp, new Set(), current)).toThrow(new Error(
+    'Неучтённые изменения при работе (5) — TEMP, каталог, создание = 1 | TEMP, файл, создание = 2' +
+    ' | недавние документы, файл, удаление = 1 | профиль редактора, файл, изменение = 1',
+  ));
+  expect(() => checkFiles(new Map(), new Map([[path.join(current, 'private-cache'), 'stamp']]),
+    local, temp, new Set())).toThrow(new Error(
+    'Неучтённые изменения после выхода (1) — профиль WebView2, файл, создание = 1',
+  ));
+});
+
 test('graphTrace разрешает лишь полную уборку прежней папки завершённого процесса', () => {
   const temp = path.join(workDir, 'temp');
   const old = path.join(temp, 'rhizomind-webview-17-0123456789abcdef');
@@ -181,11 +204,40 @@ function profileOwner(name: string) {
   if (match && Number(match[1]) <= 0xffff_ffff) return Number(match[1]);
 }
 
+// Только фиксированные названия для журнала CI. Эти категории не влияют на допуск.
+function changeArea(file: string, local: string, temp: string) {
+  if (file.startsWith(workDir + path.sep)) return 'папка теста';
+  if (file.startsWith(temp + path.sep)) {
+    const parts = path.relative(temp, file).split(path.sep);
+    if (profileOwner(parts[0] ?? '') !== undefined) return 'профиль WebView2';
+    return parts.length === 1 ? 'TEMP' : 'подпапка TEMP';
+  }
+  // В снимке три корня. За пределами TEMP и LOCALAPPDATA остаётся APPDATA.
+  const relative = path.relative(local, file).split(path.sep).join('/');
+  if (!file.startsWith(local + path.sep)) {
+    return /\/Microsoft\/Windows\/Recent(?:\/|$)/i.test(relative) ? 'недавние документы' : 'Roaming';
+  }
+  if (/^Rhizomind(?:\/|$)/i.test(relative)) return 'профиль редактора';
+  if (/^D3DSCache(?:\/|$)/i.test(relative)) return 'кэш графики';
+  if (/^Microsoft\/(?:OneAuth|Credentials|TokenBroker)(?:\/|$)/i.test(relative)) return 'авторизация Windows';
+  if (/^Microsoft\/(?:Windows\/)?PowerShell(?:\/|$)/i.test(relative)) return 'PowerShell';
+  if (/^Microsoft\/Windows(?:\/|$)/i.test(relative)) return 'компоненты Windows';
+  return 'Local';
+}
+
 function checkFiles(before: Snapshot, after: Snapshot, local: string, temp: string, live: ReadonlySet<number>, current?: string) {
   let unexpected = 0;
+  const counts = new Map<string, number>();
+  function record(file: string, operation: 'создание' | 'изменение' | 'удаление') {
+    const kind = file.endsWith(path.sep) ? 'каталог' : 'файл';
+    const group = [changeArea(file, local, temp), kind, operation].join(', ');
+    counts.set(group, (counts.get(group) ?? 0) + 1);
+    unexpected++;
+  }
   for (const [file, stamp] of after) {
     if (before.get(file) === stamp || (current && file.startsWith(current + path.sep))) continue;
-    if (!accounted(local, file, !before.has(file), false)) unexpected++;
+    const added = !before.has(file);
+    if (!accounted(local, file, added, false)) record(file, added ? 'создание' : 'изменение');
   }
   for (const file of before.keys()) {
     if (after.has(file)) continue;
@@ -194,10 +246,13 @@ function checkFiles(before: Snapshot, after: Snapshot, local: string, temp: stri
     const pid = profileOwner(name);
     const dir = path.join(temp, name) + path.sep;
     if (pid !== undefined && !live.has(pid) && before.get(dir) === 'dir' && !after.has(dir)) continue;
-    if (!accounted(local, file, false, true)) unexpected++;
+    if (!accounted(local, file, false, true)) record(file, 'удаление');
   }
-  // Не публикуем пути, имена и содержимое файлов профиля в журнале CI.
-  expect(unexpected, current ? 'Неучтённые изменения при работе' : 'Неучтённые изменения после выхода').toBe(0);
+  if (unexpected) {
+    const phase = current ? 'при работе' : 'после выхода';
+    const summary = [...counts.keys()].sort().map((group) => group + ' = ' + counts.get(group)).join(' | ');
+    throw new Error('Неучтённые изменения ' + phase + ' (' + unexpected + ') — ' + summary);
+  }
 }
 
 function checkRegistry(before: RegExport, after: RegExport, name: string) {
