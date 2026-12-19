@@ -14,7 +14,7 @@
   // Свои команды ядра API v1 — ровно список src-tauri/src/commands/list.rs
   // (из него же AppManifest::commands и generate_handler!). Новая команда
   // добавляется туда, в capabilities/main.json и сюда; расхождение ловит
-  // тест filter.test.ts.
+  // тест фильтра изоляции в tools/check-no-network.
   var OWN_COMMANDS = Object.freeze([
     'vault_list',
     'vault_current',
@@ -62,7 +62,7 @@
   // (EVENT_NAMES). Подписка на другие события, в том числе встроенные события
   // Tauri (`tauri://window-created`, `tauri://webview-created` и др.), запрещена:
   // Tauri рассылает их всем окнам, и в них — метки других окон (ревью
-  // безопасности 1.3). Расхождение со списком ядра ловит тест filter.test.ts.
+  // безопасности 1.3). Расхождение со списком ядра ловит тест в tools/check-no-network.
   var CORE_EVENTS = Object.freeze([
     'vault:changed',
     'note:changed',

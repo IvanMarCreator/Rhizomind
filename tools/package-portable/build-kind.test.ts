@@ -1,7 +1,14 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { WEBDRIVER_BUILD_MARKER, isWebdriverBuild } from './build-kind.ts';
+import { WEBDRIVER_BUILD_MARKER, isGraphBuild, isWebdriverBuild } from './build-kind.ts';
+
+it('метка прототипа независима от метки WebDriver', () => {
+  expect(isGraphBuild(Buffer.from('Rhizomind ТЕСТОВАЯ СБОРКА (webdriver)'))).toBe(false);
+  const graph = Buffer.from('MZ...RHIZOMIND_GRAPH_BENCHMARK...');
+  expect(isGraphBuild(graph)).toBe(true);
+  expect(isWebdriverBuild(graph)).toBe(false);
+});
 
 describe('package:portable: тестовая сборка не упаковывается', () => {
   it('узнаёт тестовую сборку по пометке в заголовке окна (UTF-8 в исполняемом файле)', () => {

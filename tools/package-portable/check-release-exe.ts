@@ -5,7 +5,7 @@
 // Код выхода 1 — упаковка прерывается.
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { isWebdriverBuild } from './build-kind.ts';
+import { canPackage } from './build-kind.ts';
 
 const root = path.join(import.meta.dirname, '..', '..');
 const targetDir = process.env.CARGO_TARGET_DIR
@@ -24,8 +24,8 @@ if (candidates.length === 0) {
   process.exit(1);
 }
 for (const exe of candidates) {
-  if (isWebdriverBuild(readFileSync(exe))) {
-    console.error(`check-release-exe: ${exe} — тестовая сборка (функция webdriver, порт отладки): упаковывать нельзя.`);
+  if (!canPackage(readFileSync(exe), 'editor')) {
+    console.error(`check-release-exe: ${exe} — сборка с WebDriver или прототип графа. Упаковка приложения запрещена.`);
     process.exit(1);
   }
 }

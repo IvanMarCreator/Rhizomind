@@ -27,6 +27,8 @@ harness = false
 # Только для сборки сценарных тестов (npm run build:e2e): передаёт WebView2
 # флаги msedgedriver (порт отладки). Выпускные сборки (build, package:*) — без неё.
 webdriver = []
+# Изолированный стенд до 0.4. У сборки для владельца нет функции webdriver.
+graph-benchmark = []
 
 [build-dependencies]
 tauri-build = { version = "=2.7.4", features = ["isolation"] }

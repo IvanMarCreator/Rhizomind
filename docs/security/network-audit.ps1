@@ -51,7 +51,7 @@
 # Скрипт не удаляет файлов (и свои capture.pml/capture.csv тоже — их удаляете
 # вы после разбора). Журнал Process Monitor
 # (capture.pml, capture.csv) содержит всё, что делала машина: его не
-# пересылайте, пересылайте results.md и summary-*.csv.
+# пересылайте. Для отчёта достаточно обезличенного итога без файлов.
 param(
   [string] $AppExe = '',
   [string] $Procmon = '',
@@ -385,7 +385,7 @@ function Watch-Network([string] $phase, [int] $Seconds = 0) {
   $found = @($script:LiveFindings | Where-Object { $_.Phase -eq $phase })
   if ($found.Count -eq 0) {
     Good "За этап «$phase» соединений процессов Rhizomind не замечено."
-    Note "- Опрос соединений (этап «$phase»): процессы Rhizomind соединений не открывали."
+    Note "- Опрос соединений (этап «$phase») не обнаружил соединений процессов Rhizomind."
   } else {
     Note "- Опрос соединений (этап «$phase»): **найдено $($found.Count)** — см. таблицу в конце."
   }
@@ -597,8 +597,8 @@ function Invoke-ProcmonAnalysis {
   return $r
 }
 
-# Почему журнал Process Monitor ничего не доказывает — конкретные причины
-# для итога (решение 107а). Пусто — журнал полный.
+# Проверяем признаки пропусков в журнале Process Monitor (решение 107а).
+# Даже при пустом списке нужно отдельно проверить охват запуска и выхода.
 function Get-ProcmonGap([object] $Analysis) {
   if ($null -eq $Analysis) { return @('журнал не выгружен в CSV (файла capture.csv нет)') }
   $gaps = New-Object System.Collections.Generic.List[string]
@@ -620,7 +620,7 @@ function Get-ProcmonGap([object] $Analysis) {
 #   no-procmon — запуск с -NoProcmon (итог только по опросу соединений);
 #   not-proven — журнал не разобран (CSV нет) или неполный (Get-ProcmonGap:
 #                нет событий корневого процесса Rhizomind, нет класса событий);
-#   analysed   — разобран и полный.
+#   analysed   — разобран, проверяемые признаки пропусков не обнаружены.
 function Get-ProcmonVerdict([switch] $NoProcmon, [object] $Analysis) {
   if ($NoProcmon) { return 'no-procmon' }
   if (@(Get-ProcmonGap $Analysis).Count -gt 0) { return 'not-proven' }
@@ -751,10 +751,10 @@ function Write-ProcmonReport([object] $Analysis) {
   Note "- Контроль полноты (любые процессы): событий на путях ``TokenBroker\Cache`` — $($Analysis.TokenBrokerRows), ``ConsentStore`` — $($Analysis.ConsentStoreRows)"
   $gaps = @(Get-ProcmonGap $Analysis)
   if ($gaps.Count -gt 0) {
-    Note "- **Журнал неполный — ничего не доказывает:** $($gaps -join '; ')."
+    Note "- **Журнал неполный — отсутствие обращений не доказано:** $($gaps -join '; ')."
     foreach ($g in $gaps) { Bad "Журнал неполный: $g" }
   } else {
-    Good 'Журнал полный: есть события Rhizomind и все классы событий (файлы, реестр, процессы, сеть).'
+    Say 'Есть события Rhizomind и все четыре класса событий (файлы, реестр, процессы, сеть). Отдельно проверьте, что запись охватила завершение всех процессов.'
   }
   Write-Table 'Сеть процессов Rhizomind и движка (должно быть пусто)' $Analysis.NetOwn @('Процесс', 'Протокол', 'Адрес') 'summary-network-app.csv'
   Note "`n- Запросы DNS (UDP Send на порт 53) процессов Rhizomind и движка: $($Analysis.DnsOwn) (должно быть 0 — подтверждение ``--host-resolver-rules``); всех процессов машины: $($Analysis.DnsAll)"
@@ -764,28 +764,35 @@ function Write-ProcmonReport([object] $Analysis) {
   Write-Table 'Записи реестра процессами Rhizomind (по ключам)' $Analysis.RegOut @('Ключ', 'Учтено') 'summary-registry.csv'
 }
 
-# Итог по сети приложения. $LiveCount — находки опроса соединений; в режиме
-# -AnalyzeOnly опроса нет.
+# NetOwn группирует события по процессу, протоколу и адресу. Опрос может
+# видеть те же соединения, а также открытые UDP-порты. В -AnalyzeOnly его нет.
 function Write-NetVerdict([object] $Analysis, [int] $LiveCount, [bool] $NoPm, [bool] $WithPoll) {
-  $appNet = $LiveCount
-  if ($Analysis) { $appNet += $Analysis.NetOwn.Count }
+  $groups = if ($Analysis) { $Analysis.NetOwn.Count } else { 0 }
   $pmVerdict = Get-ProcmonVerdict -NoProcmon:$NoPm -Analysis $Analysis
-  $poll = ''
-  if ($WithPoll) { $poll = ' Опрос соединений обращений не нашёл, но этого мало.' }
-  if ($appNet -eq 0 -and $pmVerdict -eq 'not-proven') {
-    $why = (@(Get-ProcmonGap $Analysis) -join '; ')
-    Bad "Не доказано: $why."
-    Note "`n**Итог по сети приложения:** **не доказано** — $why.$poll Аудит нужно повторить с рабочим журналом (инструкция, раздел «Если итог: не доказано»)."
-  } elseif ($appNet -eq 0) {
-    Good 'Процессы Rhizomind и движка не обращались к сети.'
-    if ($NoPm) {
-      Note "`n**Итог по сети приложения:** опрос соединений обращений не нашёл; журнал Process Monitor не снимался (-NoProcmon) — для критериев 3 и 4 этого недостаточно."
-    } else {
-      Note "`n**Итог по сети приложения:** обращений процессов Rhizomind и движка не найдено."
-    }
+  $limit = ''
+  if ($pmVerdict -ne 'analysed') {
+    $why = if ($NoPm) { 'журнал Process Monitor не снимался (-NoProcmon)' } else { @(Get-ProcmonGap $Analysis) -join '; ' }
+    $limit = "$why. Короткие соединения, в том числе при выходе, могли остаться незамеченными."
+  }
+  if ($groups -gt 0 -or $LiveCount -gt 0) {
+    $message = if ($groups -gt 0) {
+      "Сетевые события процессов Rhizomind или движка — нарушение. Групп событий в журнале — $groups."
+    } else { 'Опрос выявил признаки сетевой активности.' }
+    if ($WithPoll) { $message += " Находок опроса — $LiveCount." }
+    if ($groups -gt 0 -and $LiveCount -gt 0) { $message += ' Данные двух источников могут пересекаться.' }
+    $message += ' Приёмку остановить и разобрать находки локально.'
+    if ($limit) { $message += " Данные неполны — $limit" }
+    Bad $message
+    Note "`n**Итог по сети приложения:** $message"
+  } elseif ($limit) {
+    if ($WithPoll) { $limit += ' Опрос соединений ничего не обнаружил.' }
+    $limit += ' Для критериев 3 и 4 этого недостаточно. Повторите аудит с полным журналом Process Monitor.'
+    Bad "Не доказано — $limit"
+    Note "`n**Итог по сети приложения:** **не доказано** — $limit"
   } else {
-    Bad "Найдены сетевые обращения процессов Rhizomind или движка: $appNet. Это нарушение — пришлите результаты."
-    Note "`n**Итог по сети приложения: найдено $appNet обращений — нарушение, разобрать.**"
+    $message = 'В проверенном журнале сетевых обращений процессов Rhizomind и движка не найдено.'
+    Good $message
+    Note "`n**Итог по сети приложения:** $message"
   }
 }
 
@@ -1433,8 +1440,8 @@ try {
   Note "- Флаги и папка движка: $(if ($script:FlagViolations) { "**нарушений $($script:FlagViolations)**" } else { 'как ожидается' }); выход: $(if ($script:ExitProblems) { "**проблем $($script:ExitProblems)**" } else { 'чисто' })"
   Say ''
   Say "Папка результатов: $OutDir"
-  Say 'Пришлите results.md и summary-*.csv. Файлы capture.pml и capture.csv не пересылайте:'
-  Say 'в них все события машины (имена файлов, пользователя). Удалите их сами, когда разбор закончен.'
+  Say 'Для отчёта используйте только обезличенный итог. Не пересылайте журналы и выгрузки.'
+  Say 'В них есть события других процессов и личные данные. Удалите их после локального разбора.'
   Note "`nПримечания владельца:`n"
   $extra = Ask 'Что ещё заметили (Enter — ничего)'
   if ($extra) { Note $extra }

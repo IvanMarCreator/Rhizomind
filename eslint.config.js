@@ -12,21 +12,18 @@ export default defineConfig(
   {
     // Проверки и сценарные тесты работают в Node.
     files: ['tools/**', 'tests/**', '*.config.ts', '*.config.js'],
+    ignores: ['tools/graph-benchmark/ui/**'],
     languageOptions: { globals: { ...globals.node } },
   },
   {
     // Интерфейс работает в WebView: только браузерные глобалы, без Node.
-    files: ['src/**'],
+    files: ['src/**', 'tools/graph-benchmark/ui/**'],
     languageOptions: { globals: { ...globals.browser } },
   },
   {
     // Изолированный iframe: обычный скрипт без модулей (isolation pattern).
     files: ['src-isolation/**/*.js'],
     languageOptions: { sourceType: 'script', globals: { ...globals.browser } },
-  },
-  {
-    files: ['src-isolation/**/*.test.ts'],
-    languageOptions: { globals: { ...globals.node } },
   },
   {
     files: ['**/*.svelte', '**/*.svelte.ts'],
@@ -61,7 +58,7 @@ export default defineConfig(
     // имени. В своём коде не используем; если понадобится — узкое исключение
     // `// eslint-disable-next-line no-restricted-syntax -- <почему>` с разбором
     // в ревью безопасности (ревью 2.4, В1; docs/SECURITY.md).
-    files: ['src/**', 'src-isolation/**'],
+    files: ['src/**', 'src-isolation/**', 'tools/graph-benchmark/ui/**'],
     rules: {
       'no-restricted-syntax': [
         'error',
