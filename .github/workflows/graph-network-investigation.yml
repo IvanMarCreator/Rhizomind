@@ -14,13 +14,16 @@ jobs:
   observe:
     if: >-
       github.repository == 'IvanMarCreator/Rhizomind' &&
-      github.event.before == 'b42e0a67759f57cd2f5ae84c2ce2331db20f7952'
+      github.event.before == 'f0cc56560054829b5531b6d1024177131a153c4b'
     runs-on: windows-latest
     timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
-        mode: [control]
+        include:
+          - { mode: graph, runtime: preinstalled, scenario: compare }
+          - { mode: graph, runtime: evergreen, scenario: compare }
+          - { mode: graph, runtime: evergreen, scenario: '' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,6 +32,16 @@ jobs:
       - name: Проверить разбор событий на искусственных примерах
         shell: pwsh
         run: ./tests/graph-benchmark/network-events.tests.ps1
+
+      # Отдельная VM, до сборки и наблюдения. Установщик не поставляется с продуктом.
+      - name: Подготовить системный Evergreen x64 на одноразовой машине
+        if: runner.environment == 'github-hosted' && matrix.runtime == 'evergreen'
+        timeout-minutes: 13
+        shell: pwsh
+        env:
+          RHIZOMIND_NET_EXPERIMENT: G6
+          RHIZOMIND_G6_PREPARE: evergreen
+        run: ./tests/graph-benchmark/prepare-evergreen.ps1
 
       - name: Собрать минимальное окно WebView2 без приложения
         if: matrix.mode == 'control'
@@ -62,6 +75,7 @@ jobs:
         env:
           MODE: ${{ matrix.mode }}
           RHIZOMIND_NET_EXPERIMENT: G6
+          RHIZOMIND_G6_SCENARIO: ${{ matrix.scenario }}
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = 'environment'

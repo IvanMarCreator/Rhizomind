@@ -154,6 +154,9 @@ Check 'late failure retains observation only' ($failedReport.ObservationOnly -an
 $cleanReport = Get-G6Observation $clean $bounds 30 $false $true
 Check 'completed checks still separate from approval' ($cleanReport.ObservationOnly -and $cleanReport.ChecksComplete -and
   !$cleanReport.ApproximateClose -and $cleanReport.CloseMs -eq 30000)
+$partial = Get-G6PartialObservation $gap
+Check 'incomplete comparison exposes blocked count only' ($partial.ObservationOnly -and $partial.IncompleteInterval -and
+  !$partial.CompareConfirmed -and !$partial.ChecksComplete -and $partial.Blocked -eq 1 -and $partial.Count -eq 5)
 
 $auditHeader = 'Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting'
 $creation = '{0CCE922B-69AE-11D9-BED3-505054503030}'
@@ -398,4 +401,87 @@ Check 'local merge prohibited' (!(Test-G6Profiles $profiles ([ref]$codes)) -and
 $profiles[1].AllowLocalFirewallRules = 'True'
 $profiles[0].Name = 'Private'
 Check 'duplicate profile' (!(Test-G6Profiles $profiles))
+Check 'graph idle plan' ((@(Get-G6RunPlan graph '') -join ',') -ceq '30,300,600')
+Check 'control idle plan' ((@(Get-G6RunPlan control $null) -join ',') -ceq '30,300')
+Check 'compare once' ((@(Get-G6RunPlan graph compare) -join ',') -ceq '255')
+foreach ($invalid in @(@('control','compare'),@('graph','other'),@('graph','COMPARE'))) {
+  $rejected = $false
+  try { $null = Get-G6RunPlan $invalid[0] $invalid[1] } catch { $rejected = $true }
+  Check 'unknown workload refused' $rejected
+}
+$browser = 'C:\synthetic\12.34.56.78\msedgewebview2.exe'
+$old = 'C:\synthetic\1.2.3.4\msedgewebview2.exe'
+$paths = @($program,$browser,$old)
+$runtime = New-G6Runtime
+Update-G6Runtime $runtime $start[0] $bounds $paths
+Update-G6Runtime $runtime (New-Row 4688 2 11 10202 $browser 10201) $bounds $paths
+Update-G6Runtime $runtime (New-Row 4688 3 12 10203 $browser 10202) $bounds $paths
+Check 'observed version and owned live children' ($runtime.Direct -and $runtime.Version -ceq '12.34.56.78' -and $runtime.Live.Count -eq 3)
+Update-G6Runtime $runtime (New-Row 4689 4 15 10203 $browser) $bounds $paths
+Update-G6Runtime $runtime (New-Row 4688 5 16 10203 $other 40000) $bounds $paths
+Check 'expired child cannot automate' ($runtime.Live.Count -eq 2 -and !$runtime.Live.ContainsKey(10203L))
+foreach ($invalid in @($old,$engine,'C:\synthetic\1.2.3\msedgewebview2.exe','C:\synthetic\1.2.3.4x\msedgewebview2.exe')) {
+  $rejected = $false
+  try { Update-G6Runtime $runtime (New-Row 4688 6 17 10204 $invalid 10202) $bounds ($paths + $invalid) }
+  catch { $rejected = $true }
+  Check 'ambiguous or invalid runtime rejected' $rejected
+}
+$outside = New-G6Runtime
+Update-G6Runtime $outside (New-Row 4688 8 19 10208 $browser 40000) $bounds $paths
+Check 'foreign browser does not confirm version' (!$outside.Direct -and !$outside.Live.Count)
+
+# Только заменённый источник событий UI. Пауза здесь лишь меняет состояние модели.
+Check 'prefer invoke for aria pressed' ((Get-G6Action 'Б · WebGL 2' $true $true 'Off') -ceq 'invoke')
+Check 'toggle only from off' ((Get-G6Action 'Вложение' $false $true 'Off') -ceq 'toggle')
+Check 'plain button requires invoke' ((Get-G6Action 'Сравнить' $true $false '') -ceq 'invoke')
+foreach ($case in @(
+  @('А · Canvas 2D',$false,$true,'On'), @('Вложение',$false,$true,'Indeterminate'),
+  @('Пусто',$false,$false,'Off'), @('Весь граф',$false,$true,''),
+  @('Продолжить на 50 000',$true,$true,'Off'), @('Светлая тема',$false,$true,'Off'),
+  @('Сравнить',$false,$true,'Off'), @('Вложение!',$true,$true,'Off')
+)) {
+  $rejected = $false
+  try { $null = Get-G6Action $case[0] $case[1] $case[2] $case[3] } catch { $rejected = $true }
+  Check 'unconfirmed UIA action refused' $rejected
+}
+foreach ($failure in 'none','disabled','wrong-count','lost','no-action','timeout') {
+  $state = @{ Stage=''; Done=$false; Cancel=$false }
+  $model = @{ Clicks=@(); Running=$false; Dark=$false; Count='10 000 узлов · 39 001 связь'
+              Variant='А · Canvas 2D'; Filter='Весь граф' }
+  $simulate = {
+    param($op,$label)
+    if ($op -eq 'pause') { $model.Running = $failure -eq 'timeout'; return }
+    if ($op -eq 'invoke') {
+      $model.Clicks += $label
+      if ($failure -eq 'no-action') { return $false }
+      switch ($label) {
+        'Сравнить' { $model.Running = $true }
+        'Б · WebGL 2' { $model.Variant = $label }
+        'А · Canvas 2D' { $model.Variant = $label }
+        'Тёмная тема' { $model.Dark = $true }
+        'Светлая тема' { $model.Dark = $false }
+        'Вложение' { $model.Filter=$label; $model.Count='1 000 узлов · 1 051 связь' }
+        'Пусто' { $model.Filter=$label; $model.Count='0 узлов · 0 связей' }
+        'Весь граф' { $model.Filter=$label; $model.Count='10 000 узлов · 39 001 связь' }
+        default { throw 'unexpected button' }
+      }
+      return $true
+    }
+    if ($label -eq 'Остановить') { return $model.Running }
+    if ($label -eq 'Продолжить на 50 000') { return !$model.Running }
+    if ($label -eq 'Тёмная тема') { return !$model.Dark }
+    if ($label -eq 'Светлая тема') { return $model.Dark }
+    if ($label -eq 'Б · WebGL 2' -and $failure -eq 'disabled') { return $false }
+    if ($op -eq 'pressed') { return $label -in $model.Variant,$model.Filter -and $failure -ne 'lost' }
+    if ($op -eq 'text') { return $label -ceq $model.Count -and $failure -ne 'wrong-count' }
+    return $true
+  }
+  try { Invoke-G6CompareSteps $state $simulate } catch { }
+  Check 'comparison rejects an unconfirmed transition' ($state.Done -eq ($failure -eq 'none'))
+  if ($failure -eq 'no-action') { Check 'failed click never repeated' ($model.Clicks.Count -eq 1) }
+  if ($failure -eq 'none') {
+    Check 'only ten thousand and exact sequence' (($model.Clicks -join '/') -ceq
+      'Сравнить/Б · WebGL 2/Тёмная тема/Вложение/Пусто/Весь граф/А · Canvas 2D/Светлая тема')
+  }
+}
 if ($script:failed) { exit 1 }

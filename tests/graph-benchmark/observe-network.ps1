@@ -381,6 +381,109 @@ function Test-G6AuditPolicy($Row, [string]$Guid, [bool]$NeedFailure) {
     return !$number -or [string]::IsNullOrEmpty($number.Value) -or $expected.Equals([string]$number.Value)
 }
 
+function Get-G6PartialObservation($Summary) {
+    return @{ ObservationOnly=$true; ChecksComplete=$false; IncompleteInterval=$true
+              CompareConfirmed=$false; Blocked=[int]$Summary.Blocked }
+}
+
+function Get-G6RunPlan([string]$Mode, [string]$Scenario) {
+    if ($Mode -ceq 'graph' -and $Scenario -ceq 'compare') { return 255 }
+    if ($Scenario) { throw 'scenario' }
+    if ($Mode -ceq 'graph') { return 30,300,600 }
+    if ($Mode -ceq 'control') { return 30,300 }
+    throw 'mode'
+}
+
+function New-G6Runtime {
+    return @{ Live=@{}; RootSeen=$false; Direct=$false; Version=''; Image='' }
+}
+
+# Только поколения, увиденные в текущем опыте, начиная с запуска самого EXE.
+function Update-G6Runtime($Runtime, $Event, $Bounds, $Programs) {
+    if ($Event.Id -notin 4688,4689 -or $Event.TimeUtc -lt $Bounds.StartUtc) { return }
+    $key = [long]$Event.Pid
+    if ($Event.Id -eq 4689) {
+        $Runtime.Live.Remove($key)
+        return
+    }
+    if ($Runtime.Live.ContainsKey($key)) { throw 'generation' }
+    if (!$Runtime.RootSeen -and $key -eq $Bounds.RootPid -and $Event.Image -eq $Bounds.RootPath) {
+        $Runtime.RootSeen = $true
+        $Runtime.Live[$key] = $Event.Image
+        return
+    }
+    if ($Event.Image -notlike '*\msedgewebview2.exe') { return }
+    if ($Event.Image -notin $Programs -or
+        $Event.Image -notmatch '\A[a-z]:\\.+\\([0-9]+(?:\.[0-9]+){3})\\msedgewebview2\.exe\z' -or
+        ($Runtime.Image -and $Runtime.Image -ne $Event.Image)) { throw 'runtime' }
+    $Runtime.Image = $Event.Image
+    $Runtime.Version = $Matches[1]
+    if ($Runtime.Live.ContainsKey([long]$Event.ParentPid)) {
+        $Runtime.Live[$key] = $Event.Image
+        if ($Event.ParentPid -eq $Bounds.RootPid) { $Runtime.Direct = $true }
+    }
+}
+
+function Get-G6Action([string]$Label, [bool]$CanInvoke, [bool]$CanToggle, [string]$Pressed) {
+    if ($Label -cin 'Сравнить','Тёмная тема','Светлая тема') {
+        if ($CanInvoke) { return 'invoke' }
+    } elseif ($Label -cin 'А · Canvas 2D','Б · WebGL 2','Вложение','Пусто','Весь граф') {
+        if ($CanToggle -and $Pressed -ceq 'Off') {
+            if ($CanInvoke) { return 'invoke' }
+            return 'toggle'
+        }
+    }
+    throw 'action'
+}
+
+function Invoke-G6CompareSteps($State, [scriptblock]$Ui) {
+    function Wait-G6Element($Phase, $Label, $Op='button', $Limit=30) {
+        $State.Stage = $Phase
+        for ($n = 0; $n -lt $Limit -and !$State.Cancel; $n++) {
+            if (& $Ui $Op $Label) { return }
+            & $Ui 'pause'
+        }
+        throw 'unconfirmed'
+    }
+    function Invoke-G6Button($Phase, $Label) {
+        Wait-G6Element $Phase $Label
+        if ($State.Cancel -or !(& $Ui 'invoke' $Label)) { throw 'invoke' }
+    }
+    $a = 'А · Canvas 2D'
+    $b = 'Б · WebGL 2'
+    $all = '10 000 узлов · 39 001 связь'
+    Wait-G6Element 'ui-start' 'Сравнить'
+    if (& $Ui 'button' 'Светлая тема') { Invoke-G6Button 'ui-initial-light' 'Светлая тема' }
+    Wait-G6Element 'ui-initial-light' 'Тёмная тема'
+    Invoke-G6Button 'ui-compare' 'Сравнить'
+    Wait-G6Element 'ui-running' 'Остановить'
+    # Эта кнопка лишь подтверждает состояние complete на 10 000.
+    Wait-G6Element 'ui-complete' 'Продолжить на 50 000' 'button' 1100
+    Wait-G6Element 'ui-first-a' $a 'pressed'
+    Wait-G6Element 'ui-first-count' $all 'text'
+    Invoke-G6Button 'ui-b' $b
+    Wait-G6Element 'ui-b-check' $b 'pressed'
+    Invoke-G6Button 'ui-dark' 'Тёмная тема'
+    Wait-G6Element 'ui-dark-check' 'Светлая тема'
+    foreach ($step in @(
+        @('ui-attachment','Вложение','1 000 узлов · 1 051 связь'),
+        @('ui-empty','Пусто','0 узлов · 0 связей'),
+        @('ui-all','Весь граф',$all)
+    )) {
+        Invoke-G6Button $step[0] $step[1]
+        Wait-G6Element ($step[0] + '-pressed') $step[1] 'pressed'
+        Wait-G6Element ($step[0] + '-count') $step[2] 'text'
+    }
+    Wait-G6Element 'ui-b-final' $b 'pressed'
+    Invoke-G6Button 'ui-a' $a
+    Wait-G6Element 'ui-a-check' $a 'pressed'
+    Invoke-G6Button 'ui-light' 'Светлая тема'
+    Wait-G6Element 'ui-light-check' 'Тёмная тема'
+    Wait-G6Element 'ui-final-count' $all 'text'
+    Wait-G6Element 'ui-final-complete' 'Продолжить на 50 000'
+    $State.Done = $true
+}
+
 if ($LibraryOnly) { return }
 if ($Mode -cnotin 'graph','control' -or !(Test-G6CurrentContext)) {
     Write-Output 'G6: refused'
@@ -532,10 +635,94 @@ function Assert-G6Audit {
     } finally { $child.Dispose() }
 }
 
-function Invoke-G6Sample([int]$Seconds) {
+# UIA работает в отдельном потоке этого же pwsh. Поиск начинается только
+# с HWND стенда. В список допустимых PID входят живые поколения его дерева.
+function Invoke-G6Automation($State, $Steps, $Choose) {
+    $ErrorActionPreference = 'Stop'
+    Set-StrictMode -Version Latest
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+    $chooseAction = [scriptblock]::Create($Choose)
+    $window = [System.Windows.Automation.AutomationElement]::FromHandle($State.Handle)
+    function Assert-G6Owner {
+        $current = $window.Current
+        if ($State.Cancel -or $current.ProcessId -ne $State.Owner -or $State.Owner -notin $State.Live -or
+            $current.NativeWindowHandle -ne $State.Handle.ToInt64() -or $current.IsOffscreen -or
+            !$current.IsEnabled -or $current.BoundingRectangle.Width -le 0 -or
+            $current.BoundingRectangle.Height -le 0) { throw 'window' }
+    }
+    $ui = {
+        param($Op, $Label)
+        if ($Op -eq 'pause') { [Threading.Thread]::Sleep(500); return }
+        Assert-G6Owner
+        $type = if ($Op -eq 'text') { [System.Windows.Automation.ControlType]::Text }
+                else { [System.Windows.Automation.ControlType]::Button }
+        $nameCheck = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::NameProperty, $Label)
+        $roleCheck = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type)
+        $match = [System.Windows.Automation.AndCondition]::new($nameCheck,$roleCheck)
+        $found = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$match)
+        if (!$found.Count) { return $false }
+        if ($found.Count -ne 1) { throw 'ambiguous' }
+        $element = $found[0]
+        $current = $element.Current
+        if ($current.ProcessId -notin $State.Live -or $current.ControlType -ne $type -or
+            !$Label.Equals($current.Name)) { throw 'owner' }
+        if (!$current.IsEnabled -or $current.IsOffscreen -or $current.BoundingRectangle.Width -le 0 -or
+            $current.BoundingRectangle.Height -le 0 -or
+            !$window.Current.BoundingRectangle.IntersectsWith($current.BoundingRectangle)) { return $false }
+        if ($Op -eq 'pressed') {
+            $toggle = $element.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+            return $toggle.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On
+        }
+        if ($Op -eq 'invoke') {
+            $invoke = $toggle = $null
+            $canInvoke = $element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)
+            $canToggle = $element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$toggle)
+            $pressed = if ($canToggle) { [string]$toggle.Current.ToggleState }
+            $action = & $chooseAction $Label $canInvoke $canToggle $pressed
+            Assert-G6Owner
+            $now = $element.Current
+            if ($now.ProcessId -ne $current.ProcessId -or $now.ProcessId -notin $State.Live -or
+                $now.ControlType -ne $type -or !$Label.Equals($now.Name) -or !$now.IsEnabled -or
+                $now.IsOffscreen -or $now.BoundingRectangle.Width -le 0 -or $now.BoundingRectangle.Height -le 0 -or
+                !$window.Current.BoundingRectangle.IntersectsWith($now.BoundingRectangle) -or $State.Cancel) {
+                throw 'expired'
+            }
+            # Не дублируем вызов, даже если подтверждение состояния задержалось.
+            if ($action -ceq 'invoke') { $invoke.Invoke() }
+            elseif ($action -ceq 'toggle' -and [string]$toggle.Current.ToggleState -ceq 'Off') { $toggle.Toggle() }
+            else { throw 'action' }
+        }
+        return $true
+    }
+    & ([scriptblock]::Create($Steps)) $State $ui
+}
+
+function New-G6CompareWorker($State) {
+    $space = [RunspaceFactory]::CreateRunspace()
+    $space.ApartmentState = 'MTA'
+    $space.ThreadOptions = 'ReuseThread'
+    $space.Open()
+    $shell = [powershell]::Create()
+    $shell.Runspace = $space
+    $null = $shell.AddScript(${function:Invoke-G6Automation}.ToString()).AddArgument($State).AddArgument(
+        ${function:Invoke-G6CompareSteps}.ToString()).AddArgument(${function:Get-G6Action}.ToString())
+    return @{ Space=$space; Shell=$shell; Pending=$null }
+}
+
+function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
     $script:stage = 'block'
     Assert-G6Block
     $control = $Mode -eq 'control'
+    $runtime = New-G6Runtime
+    $confirmed = $false
+    if ($Compare) {
+        $script:stage = 'ui-prepare'
+        if ($control -or $Seconds -ne 255) { throw 'scenario' }
+        $uiState = [hashtable]::Synchronized(@{ Stage='ui-load'; Cancel=$false; Done=$false })
+        $worker = New-G6CompareWorker $uiState
+    }
     $arguments = if ($control) { 'webview','rhizomind-flags+lang+pump',[string]$Seconds }
     $events = [Collections.Generic.List[object]]::new()
     $cursor = Get-G6Bookmark
@@ -545,6 +732,8 @@ function Invoke-G6Sample([int]$Seconds) {
     $child = Start-G6Child $exe $arguments -ReadResult:$control
     $app = $child.Process
     $requested = $false
+    $reported = $false
+    $summary = $null
     try {
         $known = [Collections.Generic.HashSet[long]]::new()
         [void]$known.Add($app.Id)
@@ -555,13 +744,14 @@ function Invoke-G6Sample([int]$Seconds) {
             CloseUtc = if ($control) { $start.AddSeconds($Seconds) } else { [datetime]::MaxValue }
         }
         $ready = $ended = $null
-        $summary = $null
         while ($true) {
             $script:stage = 'events'
             Start-Sleep -Milliseconds 500
             $next = Get-G6Bookmark
             $check = $false
             foreach ($e in Read-G6Events $cursor $next) {
+                $script:stage = 'runtime-identity'
+                Update-G6Runtime $runtime $e $bounds $programs
                 if ($e.Id -eq 4688 -and $e.Image -like '*\msedgewebview2.exe' -and $e.Image -notin $programs) {
                     $script:stage = 'unprotected-runtime'
                     throw 'runtime'
@@ -578,6 +768,7 @@ function Invoke-G6Sample([int]$Seconds) {
                 if ($e.Id -ne 4689 -or $e.Image -in $programs) { $check = $true }
             }
             $cursor = $next
+            if ($Compare) { $uiState.Live = [long[]]@($runtime.Live.Keys) }
             $app.Refresh()
             $elapsed = $clock.Elapsed.TotalSeconds
             if ($app.HasExited -and $null -eq $ended) {
@@ -590,6 +781,7 @@ function Invoke-G6Sample([int]$Seconds) {
                 $script:stage = 'correlation'
                 $summary = Get-NetworkSummary -Events $events.ToArray() -EndUtc ([datetime]::UtcNow) @bounds
                 if ($summary.Allowed -or $summary.Issues.Count -or $summary.Processes -gt $summary.WebViews + 1) {
+                    if ($Compare) { $uiState.Cancel = $true }
                     $script:stage = 'unverified-isolation'
                     $report = $summary
                     # Ранний выход может быть виден по 4689 ещё до конца хвоста.
@@ -601,20 +793,44 @@ function Invoke-G6Sample([int]$Seconds) {
                             $script:stage = 'control-duration'
                         }
                     }
+                    $reported = $true
                     Write-Host (ConvertTo-Json -InputObject $report -Compress -Depth 6)
                     throw 'isolation'
                 }
             }
             if ($final) { break }
             $script:stage = 'timeout'
-            if ($elapsed -gt $Seconds + 110) { throw 'deadline' }
+            if ($Compare) {
+                if ($elapsed -gt 575) { throw 'deadline' }
+                if ($worker.Pending -and !$requested -and $app.MainWindowHandle -ne $uiState.Handle) {
+                    $script:stage = 'ui-window'
+                    throw 'window'
+                }
+                if ($worker.Pending -and !$confirmed) {
+                    $script:stage = $uiState.Stage
+                    if ($elapsed -gt 550 -or $app.HasExited) { throw 'ui' }
+                    if ($worker.Pending.IsCompleted) {
+                        $null = $worker.Shell.EndInvoke($worker.Pending)
+                        if ($worker.Shell.HadErrors -or !$uiState.Done) { throw 'ui' }
+                        $confirmed = $true
+                    }
+                }
+            } elseif ($elapsed -gt $Seconds + 110) { throw 'deadline' }
             if ($null -ne $ended) { continue }
             if ($null -eq $ready) {
                 if ($elapsed -gt 30) { throw 'startup' }
-                if ($summary -and $summary.WebViews -ge 2 -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
+                if ($summary -and $summary.WebViews -ge 2 -and $runtime.Direct -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
                     $ready = $elapsed
+                    if ($Compare) {
+                        $script:stage = 'ui-begin'
+                        $uiState.Handle = $app.MainWindowHandle
+                        $uiState.Owner = $app.Id
+                        $worker.Pending = $worker.Shell.BeginInvoke()
+                    }
                 }
-            } elseif (!$control -and !$requested -and $elapsed -ge $ready + $Seconds) {
+            } elseif (!$control -and !$requested -and
+                      (($Compare -and $confirmed -and $elapsed -ge $Seconds) -or
+                       (!$Compare -and $elapsed -ge $ready + $Seconds))) {
                 $script:stage = 'close'
                 if ($app.MainModule.FileName -ne $exe) { throw 'identity' }
                 $bounds.CloseUtc = [datetime]::UtcNow
@@ -625,7 +841,10 @@ function Invoke-G6Sample([int]$Seconds) {
         $checked = $false
         try {
             $script:stage = 'incomplete'
-            if (!$summary.Complete -or $null -eq $ready -or (!$control -and !$requested) -or $app.ExitCode -ne 0) { throw 'exit' }
+            if (!$summary.Complete -or $null -eq $ready -or (!$control -and !$requested) -or
+                ($Compare -and !$confirmed) -or $app.ExitCode -ne 0) { throw 'exit' }
+            $script:stage = 'runtime-version'
+            if (!$runtime.Direct -or !$runtime.Version) { throw 'version' }
             if ($control) {
                 $script:stage = 'control-result'
                 $issues = @(Get-G6ControlIssues $child.Result $events $app.Id ($bounds.ExitUtc -ge $bounds.CloseUtc))
@@ -639,11 +858,29 @@ function Invoke-G6Sample([int]$Seconds) {
             $checked = $true
         } finally {
             $report = Get-G6Observation $summary $bounds $Seconds $control $checked
+            $report.CompareConfirmed = $confirmed
+            if ($checked) { $report.RuntimeVersion = $runtime.Version }
+            $reported = $true
             Write-Host (ConvertTo-Json -Compress -Depth 6 -InputObject $report)
         }
         return $summary.Blocked
+    } catch {
+        if ($Compare -and !$reported -and $summary -and ($script:stage -like 'ui-*' -or $script:stage -eq 'timeout')) {
+            $uiState.Cancel = $true
+            Write-Host (ConvertTo-Json -Compress -InputObject (Get-G6PartialObservation $summary))
+        }
+        throw
     } finally {
         # Только своё окно. При отказе защиты отменяем остальные запуски.
+        if ($Compare) {
+            $uiState.Cancel = $true
+            if ($worker.Pending -and !$worker.Pending.IsCompleted) {
+                $null = $worker.Shell.BeginStop($null,$null)
+            } else {
+                $worker.Shell.Dispose()
+                $worker.Space.Dispose()
+            }
+        }
         if (!$requested -and !$app.HasExited -and $app.MainModule.FileName -eq $exe) {
             [void]$app.CloseMainWindow()
             [void]$app.WaitForExit(5000)
@@ -698,9 +935,10 @@ public static extern uint QueryDosDevice(string drive, System.Text.StringBuilder
     }
     $stage = 'audit'
     Assert-G6Audit
-    $durations = if ($Mode -eq 'graph') { 30,300,600 } else { 30,300 }
+    $scenario = $env:RHIZOMIND_G6_SCENARIO
+    $durations = @(Get-G6RunPlan $Mode $scenario)
     $total = 0
-    foreach ($seconds in $durations) { $total += Invoke-G6Sample $seconds }
+    foreach ($seconds in $durations) { $total += Invoke-G6Sample $seconds -Compare:($scenario -ceq 'compare') }
     if ($total) { exit 1 }
     exit 0
 } catch {
