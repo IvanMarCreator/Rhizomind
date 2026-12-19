@@ -80,7 +80,7 @@
 ### Права окон и изоляционный фильтр (г)
 
 - Окна хранилищ (`capabilities/main.json`): 24 своих команды + `core:event:allow-listen`/`allow-unlisten`; окно управления (`capabilities/manager.json`): 7 команд группы «Хранилища», без прав Tauri. Каждое право используется интерфейсом; лишних нет; `core:default`, `core:window:*`, `core:webview:*`, `dialog:*`, `fs:*`, `opener:*`, `shell:*`, `http:*` не выданы. Состав сверяют `main_capability_allows_exactly_vault_window_commands_and_event_listening`, `manager_capability_allows_exactly_manager_commands`, второй рубеж ядра — `core_refuses_manager_commands_from_other_windows`.
-- Фильтр `src-isolation/index.js`: 28 команд из `commands/list.rs`, `plugin:event|listen` — только 7 событий ядра и только с целью `WebviewWindow` и непустой меткой, `unlisten`; остальное подменяется на несуществующую команду. Расхождение со списком ядра ловит `filter.test.ts`. Фильтр не различает окна (это делают capability и ядро) — так задумано.
+- Фильтр `src-isolation/index.js`: 28 команд из `commands/list.rs`, `plugin:event|listen` — только 7 событий ядра и только с целью `WebviewWindow` и непустой меткой, `unlisten`; остальное подменяется на несуществующую команду. Расхождение со списком ядра ловит [тест фильтра](../../tools/check-no-network/isolation-filter.test.ts). Фильтр не различает окна (это делают capability и ядро) — так задумано.
 - `withGlobalTauri: false`, `freezePrototype: true`, isolation pattern включён (`tauri.conf.json`).
 
 ## 3. Расхождения

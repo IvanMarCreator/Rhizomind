@@ -1,0 +1,386 @@
+// Автономный архив. Не запускает драйвер и не подготавливает список хранилищ.
+import { execFileSync, spawn } from 'node:child_process';
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+  renameSync, rmSync, watch, writeFileSync,
+} from 'node:fs';
+import path from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import { expect, test } from 'vitest';
+import { WEBDRIVER_BUILD_MARKER } from '../../tools/package-portable/build-kind.ts';
+import { assertGraphBinary, assertResources, resources, unpackCheckedGraph } from '../../tools/graph-benchmark/package.ts';
+import { descendants, processes, sameInstance, type ProcessInfo } from '../../tools/traces/processes.ts';
+import { checkRegistryChanges, diffRegistry, parseRegExport, type RegExport } from '../../tools/traces/registry.ts';
+
+const workDir = path.resolve(import.meta.dirname, '../../scratchpad/graph04-tools');
+
+test('graphTrace не разрешает запись списка хранилищ, профиля и посторонних файлов кэша', () => {
+  const known = (name: string, removed = false) => accounted(workDir, path.join(workDir, name), !removed, removed);
+  expect(known('Rhizomind/vaults.json')).toBe(false);
+  expect(known('Rhizomind/vaults.json', true)).toBe(false);
+  expect(known('Rhizomind/backup.json')).toBe(false);
+  expect(known('D3DSCache/1234567890abcdef/shader.bin')).toBe(true);
+  expect(known('D3DSCache/other/shader.bin')).toBe(false);
+  expect(known('D3DSCache/1234567890abcdef/a/b')).toBe(false);
+  expect(known('Microsoft/OneAuth/accounts/abcd')).toBe(true);
+  expect(known('Microsoft/OneAuth/accounts/abcd', true)).toBe(false);
+});
+
+test('graphTrace разрешает лишь полную уборку прежней папки завершённого процесса', () => {
+  const temp = path.join(workDir, 'temp');
+  const old = path.join(temp, 'rhizomind-webview-17-0123456789abcdef');
+  const dir = old + path.sep;
+  const files: Snapshot = new Map([[dir, 'dir'], [path.join(old, 'cache'), 'file']]);
+  const removed = (before: Snapshot, after: Snapshot = new Map(), live: number[] = []) =>
+    () => checkFiles(before, after, workDir, temp, new Set(live));
+  expect(removed(files)).not.toThrow();
+  expect.soft(removed(new Map([[old, 'file']]))).toThrow(/Неучтённые/);
+  expect.soft(removed(new Map([[dir.replace('-17-', '-4294967296-'), 'dir']]))).toThrow(/Неучтённые/);
+  expect.soft(removed(files, new Map([[dir, 'dir']]))).toThrow(/Неучтённые/);
+  expect.soft(removed(files, new Map(), [17])).toThrow(/Неучтённые/);
+});
+
+test('graphTrace видит исчезновение метки в HKCU и не принимает пустую выгрузку', () => {
+  const clean = parseRegExport('[HKEY_CURRENT_USER\\Software]\r\n');
+  const marked = parseRegExport('[HKEY_CURRENT_USER\\Software\\Sample]\r\n"key"="Rhizomind"');
+  const changed = parseRegExport('[HKEY_CURRENT_USER\\Software\\Sample]\r\n"key"="other"');
+  expect(() => checkRegistry(clean, changed, 'synthetic')).not.toThrow();
+  expect(() => checkRegistry(clean, marked, 'synthetic')).toThrow(/HKCU/);
+  expect.soft(() => checkRegistry(marked, changed, 'synthetic')).toThrow(/HKCU/);
+  expect.soft(() => checkRegistry(marked, clean, 'synthetic')).toThrow(/HKCU/);
+  expect.soft(() => checkRegistry(parseRegExport(''), clean, 'synthetic')).toThrow(/HKCU/);
+  expect.soft(() => checkRegistry(clean, parseRegExport(''), 'synthetic')).toThrow(/HKCU/);
+});
+
+test('graphTrace отслеживает поздних потомков по дереву и папке, исключает повторное использование PID', () => {
+  const data = 'C:\\Synthetic Profile\\EBWebView';
+  const proc = (id: number, parent: number, created: string, folder?: string): ProcessInfo => ({
+    Name: 'msedgewebview2.exe', ProcessId: id, ParentProcessId: parent, Created: created,
+    CommandLine: folder ? '--user-data-dir="' + folder + '" --type=renderer' : '',
+  });
+  const early = proc(20, 10, '100', data);
+  const late = proc(30, 20, '101');
+  const orphan = proc(40, 99, '102', data);
+  const reused = proc(20, 99, '105', data + '-other');
+  expect.soft(survivors([early], [late], data)).toEqual([late]);
+  expect.soft(survivors([early], [orphan], data)).toEqual([orphan]);
+  expect.soft(survivors([early], [reused, late], data)).toEqual([late]);
+  expect(survivors([early], [reused, proc(30, 20, '106')], data)).toEqual([]);
+  expect(survivors([early], [proc(30, 20, '99')], data)).toEqual([]);
+  const debug = { ...orphan, CommandLine: orphan.CommandLine + ' --remote-debugging-pipe' };
+  expect(() => remember([early], survivors([early], [debug], data))).toThrow(/отладк/);
+});
+
+test('graphTrace ждёт процесс отрисовки и не принимает подмену корневого процесса', () => {
+  const known: ProcessInfo[] = [];
+  const main = { Name: 'graph.exe', ProcessId: 10, ParentProcessId: 1, Created: '10', CommandLine: '' };
+  const browser = { ...main, Name: 'msedgewebview2.exe', ProcessId: 20, ParentProcessId: 10, Created: '11' };
+  const renderer = { ...browser, ProcessId: 30, ParentProcessId: 20, Created: '12', CommandLine: '--type=renderer' };
+  expect.soft(browserFor(10, known, [main, browser])).toBeUndefined();
+  expect(browserFor(10, known, [main, browser, renderer])).toBe(browser);
+  const other = { ...browser, ProcessId: 19 };
+  expect(browserFor(10, known, [main, other, browser, renderer])).toBe(browser);
+  expect(browserFor(10, known, [main, browser, { ...renderer, ParentProcessId: 10 }])).toBeUndefined();
+  expect.soft(() => browserFor(10, known, [{ ...main, Created: '13' }])).toThrow(/процесс/);
+});
+
+test('graphArchive отбрасывает подмену, переименование и добавление ресурсов', () => {
+  mkdirSync(workDir, { recursive: true });
+  const dir = mkdtempSync(path.join(workDir, 'manifest-'));
+  try {
+    const isolation = path.join(dir, 'isolation');
+    const ui = path.join(dir, 'ui');
+    const js = path.join(ui, 'assets', 'bundle.js');
+    mkdirSync(path.dirname(js), { recursive: true });
+    mkdirSync(isolation);
+    writeFileSync(path.join(isolation, 'index.html'), 'frame');
+    writeFileSync(path.join(isolation, 'index.js'), 'filter');
+    writeFileSync(path.join(ui, 'index.html'), 'app');
+    writeFileSync(js, 'original');
+    const checked = resources(ui, isolation);
+    assertResources(checked, ui, isolation);
+    writeFileSync(js, 'modified');
+    expect(() => assertResources(checked, ui, isolation)).toThrow(/ресурс/);
+    writeFileSync(js, 'original');
+    renameSync(js, js + '.renamed');
+    expect(() => assertResources(checked, ui, isolation)).toThrow(/ресурс/);
+    renameSync(js + '.renamed', js);
+    writeFileSync(path.join(isolation, 'extra.js'), 'changed');
+    expect(() => assertResources(checked, ui, isolation)).toThrow(/ресурс/);
+    expect(() => resources(ui, isolation)).toThrow(/ресурс/);
+    rmSync(path.join(isolation, 'extra.js'));
+    writeFileSync(path.join(isolation, 'filter.test.ts'), 'test scenario');
+    expect(() => resources(ui, isolation)).toThrow(/ресурс/);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('graphArchive отклоняет редактор и сборку с WebDriver', () => {
+  const graph = Buffer.from('RHIZOMIND_GRAPH_BENCHMARK');
+  const webdriver = Buffer.concat([graph, Buffer.from(WEBDRIVER_BUILD_MARKER)]);
+  assertGraphBinary(graph, false);
+  assertGraphBinary(webdriver, true);
+  expect(() => assertGraphBinary(Buffer.from('editor'), false)).toThrow();
+  expect(() => assertGraphBinary(webdriver, false)).toThrow();
+  expect(() => assertGraphBinary(graph, true)).toThrow();
+  expect(() => assertGraphBinary(Buffer.concat([graph, Buffer.from('/filter.test.ts')]), false)).toThrow(/тест/);
+});
+
+type Snapshot = Map<string, string>;
+
+// Только метаданные. Содержимое пользовательских файлов, включая vaults.json,
+// не открываем. Ссылки и точки соединения не обходим.
+function snapshot(roots: string[]): Snapshot {
+  const files: Snapshot = new Map();
+  function walk(dir: string) {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      // Системные папки без прав чтения и исчезнувшие временные каталоги.
+      if (!roots.includes(dir) && ['EPERM', 'EACCES', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        files.set(file + path.sep, 'dir');
+        walk(file);
+      } else {
+        const stat = lstatSync(file, { throwIfNoEntry: false });
+        if (stat) files.set(file, [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join('/'));
+      }
+    }
+  }
+  for (const root of roots) walk(root);
+  return files;
+}
+
+// Те же точные границы, что в tests/e2e/traces.test.ts и SECURITY.md,
+// но без исключения для Rhizomind/vaults.json или его копий.
+function accounted(local: string, file: string, added: boolean, removed: boolean) {
+  const p = path.relative(local, file).split(path.sep).join('/');
+  const dir = file.endsWith(path.sep);
+  if (/^D3DSCache\/[a-f0-9]{16}\/[^/]+$/i.test(p) && !dir) return true;
+  if (removed) return false;
+  if (/^D3DSCache(?:\/[a-f0-9]{16})?$/i.test(p) && dir) return true;
+  if (/^Microsoft\/OneAuth(?:\/accounts)?$/i.test(p) && dir) return true;
+  if (/^Microsoft\/OneAuth\/accounts\/[a-f0-9]+$/i.test(p) && !dir) return true;
+  if (p === 'Microsoft/Credentials/DFBE70A7E5CC19A398EBF1B96859CE5D') return added && !dir;
+  if (p === 'Microsoft/TokenBroker/Cache/01c5cb21ab1d4fd56e65159d6c36cd5db1f647e1.tbres') return !dir;
+  // Известный фон Windows, выгрузка куста HKCU и PowerShell самого теста.
+  return /^Microsoft\/(?:Windows\/)?PowerShell\//i.test(p)
+    || /^Microsoft\/CLR_v4\.0\/UsageLogs\/powershell[^/]*\.log$/i.test(p)
+    || /^Microsoft\/Windows\/(?:WebCache\/|UsrClass\.dat[^/]*$)/i.test(p);
+}
+
+// Тот же формат и границы u32, что у webview_traces::owner_pid.
+function profileOwner(name: string) {
+  const match = /^rhizomind-webview-(\d{1,10})-[a-f0-9]{16}$/.exec(name);
+  if (match && Number(match[1]) <= 0xffff_ffff) return Number(match[1]);
+}
+
+function checkFiles(before: Snapshot, after: Snapshot, local: string, temp: string, live: ReadonlySet<number>, current?: string) {
+  let unexpected = 0;
+  for (const [file, stamp] of after) {
+    if (before.get(file) === stamp || (current && file.startsWith(current + path.sep))) continue;
+    if (!accounted(local, file, !before.has(file), false)) unexpected++;
+  }
+  for (const file of before.keys()) {
+    if (after.has(file)) continue;
+    // Уборка целой папки, не одноимённого файла или части действующего профиля.
+    const name = path.relative(temp, file).split(path.sep, 1)[0] ?? '';
+    const pid = profileOwner(name);
+    const dir = path.join(temp, name) + path.sep;
+    if (pid !== undefined && !live.has(pid) && before.get(dir) === 'dir' && !after.has(dir)) continue;
+    if (!accounted(local, file, false, true)) unexpected++;
+  }
+  // Не публикуем пути, имена и содержимое файлов профиля в журнале CI.
+  expect(unexpected, current ? 'Неучтённые изменения при работе' : 'Неучтённые изменения после выхода').toBe(0);
+}
+
+function checkRegistry(before: RegExport, after: RegExport, name: string) {
+  if (!before.size || !after.size) throw new Error('Пустая выгрузка HKCU');
+  // Обратная разница возвращает прежние данные заменённых значений и целиком удалённых ключей.
+  const changes = [...diffRegistry(before, after), ...diffRegistry(after, before)];
+  const { violations } = checkRegistryChanges(changes, { app: ['rhizomind', name], data: [] });
+  if (violations.length) throw new Error('Неучтённые изменения HKCU');
+}
+
+const webview = (p: ProcessInfo) => p.Name.toLowerCase() === 'msedgewebview2.exe';
+
+function dataFolder(p: ProcessInfo) {
+  const match = /(?:^|\s)--user-data-dir=(?:"([^"]+)"|([^\s"]+))(?=\s|$)/i.exec(p.CommandLine ?? '');
+  return match?.[1] ?? match?.[2];
+}
+
+function survivors(known: ProcessInfo[], all: ProcessInfo[], data: string) {
+  // У позднего процесса уже мог исчезнуть родитель. В этом случае известна
+  // либо точная папка этого запуска, либо связь с ранее замеченным процессом.
+  const matching = all.filter((p) => {
+    const folder = dataFolder(p);
+    return webview(p) && folder && path.win32.relative(folder, data) === '';
+  });
+  const alive = new Set<number>();
+  for (const parent of [...known, ...matching]) {
+    const now = all.find((p) => p.ProcessId === parent.ProcessId);
+    let candidates = all;
+    if (now && sameInstance(parent, now)) {
+      alive.add(now.ProcessId);
+    } else {
+      // При переиспользовании PID старый потомок мог пережить родителя.
+      // Учитываем лишь его прямых детей, созданных до появления нового владельца PID.
+      candidates = [parent, ...all.filter((p) => {
+        if (!now || p.ParentProcessId !== parent.ProcessId) return true;
+        if (!p.Created || !now.Created) throw new Error('Не определено время создания процесса');
+        return BigInt(p.Created) < BigInt(now.Created);
+      })];
+    }
+    // descendants отсеивает процессы, появившиеся раньше своего предполагаемого родителя.
+    for (const child of descendants(parent, candidates)) alive.add(child.ProcessId);
+  }
+  return all.filter((p) => alive.has(p.ProcessId));
+}
+
+function remember(known: ProcessInfo[], seen: ProcessInfo[]) {
+  if (seen.some((p) => /--remote-debugging-(?:port|pipe)/.test(p.CommandLine ?? ''))) {
+    throw new Error('Обнаружен процесс с отладкой');
+  }
+  for (const p of seen) if (!known.some((old) => sameInstance(old, p))) known.push(p);
+}
+
+function browserFor(pid: number, known: ProcessInfo[], all: ProcessInfo[]) {
+  const main = all.find((p) => p.ProcessId === pid);
+  if (!main) return;
+  if (known[0] && !sameInstance(known[0], main)) throw new Error('Сменился процесс стенда');
+  const tree = descendants(main, all);
+  remember(known, [main, ...tree]);
+  const browsers = tree.filter((p) => p.ParentProcessId === pid && webview(p) &&
+    descendants(p, tree).some((child) => webview(child) && /(?:^|\s)--type=renderer(?:\s|$)/.test(child.CommandLine ?? '')));
+  if (browsers.length === 1) return browsers[0];
+}
+
+async function waitForBrowser(pid: number, known: ProcessInfo[], exit: Promise<number | null>) {
+  const deadline = Date.now() + 30_000;
+  const stopped = exit.then(() => { throw new Error('Окно закрылось при запуске'); });
+  while (Date.now() < deadline) {
+    await Promise.race([pause(250), stopped]);
+    const browser = browserFor(pid, known, processes());
+    if (browser) return browser;
+  }
+  throw new Error('WebView2 не начал отрисовку за 30 с');
+}
+
+function registry(dir: string) {
+  const file = path.join(dir, 'snapshot.reg');
+  try {
+    execFileSync('reg.exe', ['export', 'HKCU', file, '/y'], { stdio: 'ignore' });
+    return parseRegExport(readFileSync(file).toString('utf16le'));
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+
+function folder(name: string) {
+  const dir = process.env[name];
+  if (!dir) throw new Error('Не задана папка ' + name);
+  return realpathSync.native(dir);
+}
+
+test.skipIf(process.platform !== 'win32')('автономный EXE — следы в профиле, кэше, TEMP и HKCU', async () => {
+  const local = folder('LOCALAPPDATA');
+  const temp = folder('TEMP');
+  const roots = [local, folder('APPDATA')];
+  if (!roots.some((dir) => temp.startsWith(dir + path.sep))) roots.push(temp);
+  mkdirSync(workDir, { recursive: true });
+  const dir = mkdtempSync(path.join(workDir, 'trace-'));
+  try {
+    const exe = unpackCheckedGraph(path.join(dir, 'app'));
+    const profile = path.join(local, 'Rhizomind');
+    const exists = existsSync(profile);
+    let touched = false;
+    const watcher = watch(exists ? profile : local, (_, name) => {
+      if (name === null || exists || name.toLowerCase() === 'rhizomind') touched = true;
+    });
+    try {
+      const live = new Set(processes().map((p) => p.ProcessId));
+      const initialRegistry = registry(dir);
+      const before = snapshot(roots);
+      const app = spawn(exe, [], { stdio: 'ignore', cwd: path.dirname(exe) });
+      const exit = new Promise<number | null>((resolve, reject) => {
+        app.once('exit', resolve);
+        app.once('error', reject);
+      });
+      const pid = app.pid;
+      if (!pid) {
+        await exit;
+        throw new Error('Стенд не запущен');
+      }
+      live.add(pid);
+      const known: ProcessInfo[] = [];
+      let closing = false;
+      async function closeWindow() {
+        closing = true;
+        // Не закрывать чужое окно при повторном использовании PID.
+        execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+          '$p = Get-Process -Id ' + pid + ' -ErrorAction Stop; ' +
+          'if ($p.Path -ne $env:RHIZOMIND_TRACE_EXE -or -not $p.CloseMainWindow()) { exit 1 }'],
+        { env: { ...process.env, RHIZOMIND_TRACE_EXE: exe }, stdio: 'ignore', timeout: 10_000 });
+        expect(await Promise.race([exit, pause(40_000, 'timeout', { ref: false })])).toBe(0);
+      }
+      try {
+        const browser = await waitForBrowser(pid, known, exit);
+        const data = readdirSync(temp, { withFileTypes: true }).filter((entry) =>
+          entry.isDirectory() && profileOwner(entry.name) === pid && !before.has(path.join(temp, entry.name) + path.sep));
+        if (data.length !== 1 || !data[0]) throw new Error('Нет отдельного профиля WebView2');
+        const current = path.join(temp, data[0].name);
+        const cmd = browser.CommandLine ?? '';
+        const actual = dataFolder(browser);
+        const expected = path.join(current, 'EBWebView');
+        // TEMP может быть записан в короткой форме 8.3. Не разрешаем по команде
+        // процесса посторонний путь, в том числе сетевой.
+        const original = path.join(process.env.TEMP ?? temp, data[0].name, 'EBWebView');
+        if (!actual || (path.relative(expected, actual) && path.relative(original, actual)) ||
+          realpathSync.native(actual) !== expected) {
+          throw new Error('Неверная папка WebView2');
+        }
+        for (const flag of ['--disable-background-networking', '--no-proxy-server', '--disable-component-update',
+          '--no-pings', '--host-resolver-rules="MAP * ~NOTFOUND"', '--edge-webview-disable-crash-reporting=1']) {
+          expect(cmd.includes(flag), flag).toBe(true);
+        }
+        const during = snapshot(roots);
+        // Пока шёл снимок диска, могли появиться новые процессы.
+        const latest = browserFor(pid, known, processes());
+        if (!latest || !sameInstance(browser, latest)) throw new Error('Сменился процесс WebView2');
+        await closeWindow();
+        expect(existsSync(current), 'Осталась временная папка WebView2').toBe(false);
+        const deadline = Date.now() + 30_000;
+        for (;;) {
+          const remaining = survivors(known, processes(), actual);
+          if (!remaining.length) break;
+          remember(known, remaining);
+          if (Date.now() > deadline) throw new Error('Процессы движка не завершились');
+          await pause(500);
+        }
+        const after = snapshot(roots);
+        checkRegistry(initialRegistry, registry(dir), data[0].name);
+        expect(touched, 'Изменился профиль редактора').toBe(false);
+        checkFiles(before, during, local, temp, live, current);
+        checkFiles(before, after, local, temp, live);
+      } finally {
+        // При падении проверки дать приложению убрать временный профиль.
+        const running = () => app.exitCode === null && app.signalCode === null;
+        if (!closing && running()) await closeWindow().catch(() => undefined);
+        if (running()) {
+          app.kill();
+          await exit;
+        }
+      }
+    } finally {
+      watcher.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});

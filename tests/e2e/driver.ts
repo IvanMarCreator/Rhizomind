@@ -19,6 +19,7 @@ const NATIVE_PORT = PORT + 1;
 const SESSION_TIMEOUT_MS = 100_000;
 
 export const SCREENSHOT_DIR = path.join(ROOT, 'test-results', 'e2e');
+type Application = 'editor' | 'graph';
 
 /** Папка сборки Cargo: CARGO_TARGET_DIR (общая папка сборки) или src-tauri/target (.cargo/config.toml). */
 function targetDir(): string {
@@ -34,8 +35,11 @@ function targetDir(): string {
  * - `release` — выпускная сборка (`npm run build`, папка сборки Cargo): на ней идут
  *   тест следов и флагов, потому что msedgedriver подменяет папку данных.
  */
-export function applicationPath(kind: 'webdriver' | 'release' = 'webdriver'): string {
+export function applicationPath(kind: 'webdriver' | 'release' = 'webdriver', application: Application = 'editor'): string {
   const exe = process.platform === 'win32' ? 'rhizomind.exe' : 'rhizomind';
+  if (application === 'graph') {
+    return path.join(ROOT, 'src-tauri', kind === 'webdriver' ? 'target-graph-e2e' : 'target-graph', 'release', exe);
+  }
   const dir = kind === 'webdriver' ? path.join(ROOT, 'src-tauri', 'target-e2e') : targetDir();
   return path.join(dir, 'release', exe);
 }
@@ -108,7 +112,7 @@ function stopDriver(driver: ChildProcess): Promise<void> {
 }
 
 /** Новая сессия WebDriver через tauri-driver: одна попытка, без повторов клиента. */
-function newSession(): Promise<WebdriverIO.Browser> {
+function newSession(application: Application, args?: string[]): Promise<WebdriverIO.Browser> {
   return remote({
     hostname: '127.0.0.1',
     port: PORT,
@@ -117,7 +121,7 @@ function newSession(): Promise<WebdriverIO.Browser> {
     connectionRetryCount: 0,
     capabilities: {
       // tauri-driver принимает путь к приложению в своём расширении возможностей.
-      'tauri:options': { application: applicationPath() },
+      'tauri:options': { application: applicationPath('webdriver', application), ...(args && { args }) },
     } as WebdriverIO.Capabilities,
   });
 }
@@ -133,6 +137,8 @@ export interface Session {
 }
 
 export interface StartOptions {
+  application?: Application;
+  args?: string[];
   /**
    * Папка хранилища, которое тестовая сборка откроет при запуске — без
    * системного окна выбора папки (переменная RHIZOMIND_E2E_VAULT, только в
@@ -193,6 +199,7 @@ export function removeTestVault(root: string): void {
 }
 
 export async function startApp(options: StartOptions = {}): Promise<Session> {
+  const application = options.application ?? 'editor';
   mkdirSync(SCREENSHOT_DIR, { recursive: true });
   // Список хранилищ тестовой сборки — во временной папке, а не в
   // %LOCALAPPDATA%\Rhizomind пользователя (RHIZOMIND_E2E_PROFILE_DIR).
@@ -245,14 +252,14 @@ export async function startApp(options: StartOptions = {}): Promise<Session> {
       );
     });
     try {
-      browser = await Promise.race([newSession(), deadline]);
+      browser = await Promise.race([newSession(application, options.args), deadline]);
     } catch (error) {
       // Один повтор — только если соединение оборвалось, а программа не
       // запустилась: второй запуск рядом с первым упёрся бы в замок одного экземпляра.
-      if (!isSocketDrop(error) || appPids().length > 0) throw error;
+      if (!isSocketDrop(error) || appPids(application).length > 0) throw error;
       console.warn(`сеанс WebDriver: соединение оборвано до запуска программы (${String(error)}); повтор`);
       await waitForPort(NATIVE_PORT, 10_000);
-      browser = await Promise.race([newSession(), deadline]);
+      browser = await Promise.race([newSession(application, options.args), deadline]);
     }
   } catch (error) {
     // Сессия не создана — afterAll не сможет остановить драйвер, останавливаем здесь.
@@ -274,11 +281,11 @@ export async function startApp(options: StartOptions = {}): Promise<Session> {
       // тестах (задача 3.2: 8 из 25 перезапусков под нагрузкой). Поэтому драйвер
       // останавливается только после выхода программы этой сессии. На Windows
       // tauri-driver держит процессы в задании ОС с завершением при закрытии.
-      const ours = process.platform === 'win32' ? [] : appPids();
+      const ours = process.platform === 'win32' ? [] : appPids(application);
       try {
         await browser.deleteSession();
       } finally {
-        if (ours.length > 0 && !(await waitForPidsGone(ours, 10_000))) {
+        if (ours.length > 0 && !(await waitForPidsGone(ours, 10_000, application))) {
           console.warn(`конец сессии WebDriver: программа (${ours.join(', ')}) не вышла за 10 с`);
         }
         await stopDriver(driver);
@@ -290,10 +297,10 @@ export async function startApp(options: StartOptions = {}): Promise<Session> {
 }
 
 /** Ждёт, пока процессы `pids` завершатся (или станут зомби); `false` — не дождались. */
-async function waitForPidsGone(pids: number[], timeoutMs: number): Promise<boolean> {
+async function waitForPidsGone(pids: number[], timeoutMs: number, application: Application): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const alive = new Set(appPids());
+    const alive = new Set(appPids(application));
     if (!pids.some((pid) => alive.has(pid))) return true;
     if (Date.now() > deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -301,8 +308,8 @@ async function waitForPidsGone(pids: number[], timeoutMs: number): Promise<boole
 }
 
 /** Процессы тестовой сборки (их запускает драйвер движка, а не тест). */
-export function appPids(): number[] {
-  const exe = applicationPath('webdriver');
+export function appPids(application: Application = 'editor'): number[] {
+  const exe = applicationPath('webdriver', application);
   if (process.platform === 'win32') {
     const out = execFileSync(
       'powershell',
@@ -336,12 +343,12 @@ export function appPids(): number[] {
  * видно, своя ли программа медлит с выходом или осталась программа прошлой
  * сессии, которую драйвер движка не завершил.
  */
-export async function waitForAppExit(timeoutMs: number): Promise<number> {
+export async function waitForAppExit(timeoutMs: number, application: Application = 'editor'): Promise<number> {
   const started = Date.now();
-  const first = appPids();
-  while (appPids().length > 0) {
+  const first = appPids(application);
+  while (appPids(application).length > 0) {
     if (Date.now() - started > timeoutMs) {
-      const left = appPids();
+      const left = appPids(application);
       console.warn(
         `программа не вышла за ${timeoutMs} мс: процессы ${left.map(describePid).join('; ')}` +
           `; при начале ожидания были ${first.join(', ') || 'нет'}`,
