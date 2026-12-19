@@ -14,14 +14,13 @@ jobs:
   observe:
     if: >-
       github.repository == 'IvanMarCreator/Rhizomind' &&
-      github.event.before == '240fb2d715fb7627ff30ddc1031d0d6131446b41'
+      github.event.before == '4b2e523b6e7b4159cf980dab5ae33108fd51065f'
     runs-on: windows-latest
     timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { mode: graph, runtime: preinstalled, scenario: compare }
           - { mode: graph, runtime: evergreen, scenario: compare }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,6 +50,38 @@ jobs:
         if: matrix.mode == 'graph'
         with:
           node-version: 22
+
+      # Единственное изменение в ресурсах программы после первого аудита —
+      # повтор последнего ручного кадра. Сравниваем с прежним вариантом только на VM.
+      - name: Получить исходную отрисовку из проверяемой ревизии PR
+        if: runner.environment == 'github-hosted' && matrix.mode == 'graph'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 4356d902b7c75c96e47baa4f3fa180b68f5195fc
+          path: scratchpad/g6-original
+          persist-credentials: false
+          sparse-checkout: tools/graph-benchmark/ui/main.ts
+          sparse-checkout-cone-mode: false
+
+      - name: Сверить обе версии отрисовки до сборки
+        if: runner.environment == 'github-hosted' && matrix.mode == 'graph'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:GITHUB_WORKSPACE 'scratchpad/g6-original'
+          $file = 'tools/graph-benchmark/ui/main.ts'
+          $original = 'f2ff9639725d112a019c4f38669c48808d89371d'
+          $current = 'ba8a979a57a612eaf40db9a19a3e2a789590db34'
+          function Assert-GraphSource([string]$Root, [string]$Expected) {
+            $entry = Get-Item -LiteralPath (Join-Path $Root $file)
+            if ($entry.PSIsContainer -or $entry.LinkType -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'source' }
+            $actual = git -C $Root hash-object "--path=$file" -- $file
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $Expected) { throw 'source' }
+          }
+          Assert-GraphSource $dir $original
+          Assert-GraphSource $env:GITHUB_WORKSPACE $current
+          Copy-Item -LiteralPath (Join-Path $dir $file) -Destination (Join-Path $env:GITHUB_WORKSPACE $file)
+          Assert-GraphSource $env:GITHUB_WORKSPACE $original
 
       - name: Подготовить автономный граф без WebDriver
         if: matrix.mode == 'graph'
