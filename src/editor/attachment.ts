@@ -33,7 +33,16 @@ const positions = StateField.define<ReadonlyMap<symbol, EditorSelection>>({
   update(previous, transaction) {
     if (!previous.size && !transaction.effects.some((effect) => effect.is(track))) return previous;
     const next = new Map(previous);
-    if (transaction.docChanged) for (const [id, range] of next) next.set(id, range.map(transaction.changes));
+    if (transaction.docChanged) {
+      // Проверяем в координатах исходного документа, до переноса выделения.
+      // Вставки на границах остаются за его пределами при map.
+      transaction.changes.iterChangedRanges((from, to) => {
+        for (const [id, selection] of next) {
+          if (selection.ranges.some((range) => from < range.to && to > range.from)) next.delete(id);
+        }
+      }, true);
+      for (const [id, selection] of next) next.set(id, selection.map(transaction.changes));
+    }
     for (const effect of transaction.effects) {
       if (!effect.is(track)) continue;
       if (effect.value.range) next.set(effect.value.id, effect.value.range);
