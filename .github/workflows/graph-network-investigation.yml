@@ -1,4 +1,4 @@
-# Однократный опыт Г6. Два отдельных временных компьютера GitHub.
+# Однократный опыт Г6. Одна временная машина, без запуска окон.
 # Внешняя изоляция всего компьютера этим опытом не проверяется.
 name: Graph WebView2 observation
 on:
@@ -14,13 +14,13 @@ jobs:
   observe:
     if: >-
       github.repository == 'IvanMarCreator/Rhizomind' &&
-      github.event.before == '52d1264ef22c0b7682c286aa5048852a71f7fb9e'
+      github.event.before == 'd52be2cbe734917bed64b50b2eed9209872d19f2'
     runs-on: windows-latest
     timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
-        mode: [control, graph]
+        mode: [control]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,7 +55,7 @@ jobs:
 
       # В конце VM уничтожается вместе с правилами. Блокировки никогда
       # не снимаются при работающих процессах. На ПК владельца шага нет.
-      - name: Запретить исходящие для тестовых программ и проверить закрытие
+      - name: Сверить правила до запуска без открытия окон
         if: runner.environment == 'github-hosted'
         timeout-minutes: 23
         shell: pwsh
@@ -104,7 +104,7 @@ jobs:
                   if (!(Test-G6RuntimeImage $version $binary)) { throw }
                   $kind = if ($binary.LinkType -eq 'HardLink') { 'hardlink' } else { 'file' }
                   $programs += $binary.FullName
-                  Write-Host "WebView2 candidate $($version.Name) kind=$kind"
+                  Write-Host "WebView2 candidate kind=$kind"
                 }
               }
             }
@@ -118,29 +118,32 @@ jobs:
               $name = "rhizomind-g6-$i"
               New-NetFirewallRule -Name $name -DisplayName $name -Program $programs[$i] -Profile Any -Enabled True -Direction Outbound -Action Block | Out-Null
             }
-            # Только добавляем аудит создания, выхода и фильтрации соединений.
-            # Ничего не очищаем, не экспортируем и не отключаем.
-            foreach ($id in '922B', '922C', '9226') {
-              $stage = "audit-$id"
-              $guid = "{0CCE$id-69AE-11D9-BED3-505054503030}"
-              $options = @('/success:enable')
-              if ($id -eq '9226') { $options += '/failure:enable' }
-              auditpol.exe /set "/subcategory:$guid" @options | Out-Null
-              if ($LASTEXITCODE) { throw }
-              $stage = "audit-read-$id"
-              $data = @(auditpol.exe /get "/subcategory:$guid" /r | ConvertFrom-Csv)
-              if ($LASTEXITCODE -or $data.Count -ne 1) { throw }
-              $stage = "audit-fields-$id"
-              if (!$data[0].'Subcategory GUID' -or !$data[0].'Inclusion Setting') { throw }
-              $stage = "audit-guid-$id"
-              if ($data[0].'Subcategory GUID' -ne $guid) { throw }
-              $stage = "audit-confirm-$id"
-              if (!(Test-G6AuditPolicy $data[0] $guid ($id -eq '9226'))) { throw }
+            $stage = 'status'
+            function Get-StatusCode($Values) {
+              $codes = foreach ($v in @($Values)) {
+                if ($null -eq $v) { 'empty' }
+                elseif ([string]$v -ceq 'Full') { 'full' }
+                elseif ([string]$v -ceq 'NotApplicable') { 'notApplicable' }
+                elseif ($v -is [enum] -or $v -is [uint16] -or $v -is [int]) {
+                  if ([int]$v -in (0..23)) { 'code' + [int]$v } else { 'other' }
+                } elseif ([string]$v -ceq '1') { 'oneAsText' }
+                else { 'unknown' }
+              }
+              if (!$codes) { return 'empty' }
+              return (@($codes) -join ',')
             }
-            $stage = 'observe'
-            $env:RHIZOMIND_BLOCKED_PROGRAMS = ConvertTo-Json -InputObject $programs -Compress
-            ./tests/graph-benchmark/observe-network.ps1 -Mode $env:MODE
-            if ($LASTEXITCODE) { exit 1 }
+            foreach ($pass in 1,2) {
+              if ($pass -eq 2) { Start-Sleep -Seconds 4 }
+              for ($i = 0; $i -lt $programs.Count; ++$i) {
+                foreach ($trace in $false,$true) {
+                  $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name "rhizomind-g6-$i" -TracePolicyStore:$trace
+                  if (@($rule).Count -ne 1) { throw }
+                  $a = Get-StatusCode $rule.EnforcementStatus
+                  $b = Get-StatusCode $rule.CimInstanceProperties['EnforcementStatus'].Value
+                  Write-Host "Probe pass=$pass index=$i trace=$trace adapter=$a cim=$b"
+                }
+              }
+            }
           } catch {
             Write-Host "STOP phase=$stage"
             exit 1
