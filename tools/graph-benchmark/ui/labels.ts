@@ -40,10 +40,10 @@ export function makeManualFrame(...args: Parameters<typeof makeFrame>): Frame {
     }
     if (label.id === selected) {
       // У верхней или нижней границы все связи могут идти внутрь поля.
-      const top = Math.max(0,Math.min(y-label.height/2, frame.height-label.height));
+      const sideY = Math.max(0,Math.min(y-label.height/2, frame.height-label.height));
       const left = x-gap-label.width, right = x+gap;
       for (const side of [left,right]) {
-        for (const y of [top,above,below]) candidates.push({...label,x:side,y});
+        for (const y of [sideY,above,below]) candidates.push({...label,x:side,y});
       }
       const offsets = [6,12,18,24];
       if (Math.min(x,frame.width-x) < label.width && Math.min(y,frame.height-y) < label.height) {
@@ -51,12 +51,12 @@ export function makeManualFrame(...args: Parameters<typeof makeFrame>): Frame {
         // должен быть ближе к выбранному узлу, чем к любой другой точке.
         const nearest2 = frame.nodes.reduce((d,id) => id === selected ? d :
           Math.min(d, (item(frame.x,id)-x)**2 + (item(frame.y,id)-y)**2), Infinity);
-        const reach = Math.sqrt(Math.max(0, nearest2/4 - (top+label.height/2-y)**2));
+        const reach = Math.sqrt(Math.max(0, nearest2/4 - (sideY+label.height/2-y)**2));
         const offset = Math.min(2*label.width, reach-label.width/2-gap-1);
         if (offset > 24) offsets.push(offset);
       }
       for (const offset of offsets) {
-        candidates.push({...label,x:left-offset,y:top},{...label,x:right+offset,y:top});
+        candidates.push({...label,x:left-offset,y:sideY},{...label,x:right+offset,y:sideY});
       }
     }
     let best: Label | undefined;
