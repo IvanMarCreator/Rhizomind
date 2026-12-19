@@ -1,0 +1,128 @@
+﻿# Только синтетические события, без чтения журнала безопасности.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+try { . (Join-Path $PSScriptRoot 'network-events.ps1') } catch { Write-Host 'FAIL summary unavailable'; exit 1 }
+$epoch = [datetime]::new(2026,1,1,0,0,0,[DateTimeKind]::Utc)
+$program = 'C:\synthetic\private-case.exe'
+$engine = 'C:\synthetic\msedgewebview2.exe'
+$other = 'C:\synthetic\another.exe'
+function New-Row($Id, $Number, $At, $Process, $Image, $Parent = 0, $Protocol = '6', $Direction = '%%14593') {
+  [pscustomobject]@{ Id=$Id; RecordId=[long]$Number; TimeUtc=$epoch.AddMilliseconds($At)
+    Pid=[long]$Process; ParentPid=[long]$Parent; Image=$Image; DestAddress='private.address.example'; DestPort='8098'
+    Protocol=$Protocol; Direction=$Direction }
+}
+function Measure-Sample($Rows, [switch] $Pending) {
+  $close = $epoch.AddMilliseconds(800)
+  $exit = $epoch.AddMilliseconds(950)
+  if ($Pending) { $close = $exit = [datetime]::MaxValue }
+  Get-NetworkSummary -Events $Rows -RootPid 10201 -RootPath $program -StartUtc $epoch -CloseUtc $close -ExitUtc $exit -EndUtc ($epoch.AddSeconds(1))
+}
+$script:failed = 0
+function Check([string] $Case, [bool] $Ok) {
+  if ($Ok) { Write-Host "OK $Case" }
+  else { $script:failed++; Write-Host "FAIL $Case" }
+}
+$start = @(
+  (New-Row 4688 1 10 10201 $program 40000)
+  (New-Row 4688 2 20 10202 $engine 10201)
+)
+$stop = @(
+  (New-Row 4689 80 900 10202 $engine)
+  (New-Row 4689 90 950 10201 $program)
+)
+$clean = Measure-Sample ($start + $stop)
+Check 'bounded observation' ($clean.Complete -and $clean.Verdict -eq 'observed-zero' -and $clean.Processes -eq 2 -and $clean.WebViews -eq 1 -and $clean.Activity.Count -eq 0)
+$empty = Measure-Sample @()
+Check 'missing records' (-not $empty.Complete -and $empty.Verdict -eq 'incomplete')
+$hostOnly = Measure-Sample @($start[0],$stop[1])
+Check 'missing browser' (-not $hostOnly.Complete -and $hostOnly.Issues -contains 'missing-browser')
+$early = Measure-Sample ($start + (New-Row 4689 40 320 10202 $engine) + $stop[1])
+Check 'premature exit' (-not $early.Complete -and $early.Issues -contains 'premature-exit')
+$live = Measure-Sample ($start + (New-Row 5156 10 101 10202 $engine)) -Pending
+Check 'live permission' ($live.Verdict -eq 'allowed' -and $live.Allowed -eq 1 -and -not $live.Complete -and $live.Issues -notcontains 'missing-exit')
+$gap = Measure-Sample ($start + (New-Row 5157 10 101 10202 $engine) + $stop[1])
+Check 'blocked despite missing exit' ($gap.Verdict -eq 'blocked' -and -not $gap.Complete -and $gap.Issues -contains 'missing-exit' -and $gap.Blocked -eq 1)
+$terminal = New-Row 5156 74 870 10202 $engine
+$mixed = Measure-Sample ($stop + $start + @(
+  (New-Row 5157 12 106 10201 $program)
+  (New-Row 5156 72 800 10202 $engine)
+  $terminal
+  $terminal
+))
+Check 'reordered, duplicate and both signals' ($mixed.Complete -and $mixed.Verdict -eq 'allowed' -and $mixed.Allowed -eq 2 -and $mixed.Blocked -eq 1)
+$group = @($mixed.Activity | Where-Object Kind -eq 'allowed')
+Check 'relative times and grouping' ($group.Count -eq 1 -and $group[0].Role -eq 'browser' -and $group[0].Phase -eq 'closing' -and $group[0].Count -eq 2 -and $group[0].FirstMs -eq 800 -and $group[0].LastMs -eq 870)
+$late = Measure-Sample ($start + $stop + @(
+  (New-Row 4688 75 899 10203 $engine 10202)
+  (New-Row 4688 81 901 10202 $engine 40000)
+  (New-Row 4688 84 903 10204 $engine 10202)
+  (New-Row 5156 85 904 10202 $engine)
+  (New-Row 5156 86 905 10204 $engine)
+  (New-Row 5157 91 955 10203 $engine)
+  (New-Row 4689 92 960 10203 $engine)
+))
+Check 'late descendant and reused browser PID' ($late.Complete -and $late.Processes -eq 3 -and $late.WebViews -eq 2 -and $late.Blocked -eq 1 -and $late.Allowed -eq 0 -and $late.Activity[0].Role -eq 'child' -and $late.Activity[0].Phase -eq 'after-exit')
+$reused = Measure-Sample ($start + $stop + @(
+  (New-Row 4688 10 150 10203 $other 40000)
+  (New-Row 5156 11 150 10203 $other)
+  (New-Row 4689 12 150 10203 $other)
+  (New-Row 4688 13 150 10203 $engine 10202)
+  (New-Row 5157 14 150 10203 $engine)
+  (New-Row 4689 15 150 10203 $engine)
+))
+Check 'simultaneous records ordered by sequence' ($reused.Complete -and $reused.Allowed -eq 0 -and $reused.Blocked -eq 1)
+$ambiguous = Measure-Sample ($start + $stop + (New-Row 5156 85 920 10202 $engine))
+Check 'network after exit' (-not $ambiguous.Complete -and $ambiguous.Issues -contains 'ambiguous-network')
+$wrong = Measure-Sample ($start + $stop + (New-Row 5156 20 300 10202 $other))
+Check 'wrong image' (-not $wrong.Complete -and $wrong.Issues -contains 'ambiguous-network')
+$lost = Measure-Sample ($start + $stop + (New-Row 4688 60 600 10202 $other 40000))
+Check 'PID reused before recorded exit' (-not $lost.Complete -and $lost.Issues -contains 'missing-exit')
+$anotherRun = Measure-Sample ($start + $stop + @(
+  (New-Row 4688 91 955 10201 $program 50000)
+  (New-Row 5156 92 970 10201 $program)
+))
+Check 'new host after confirmed exit' ($anotherRun.Complete -and $anotherRun.Processes -eq 2 -and $anotherRun.Allowed -eq 0)
+$conflict = Measure-Sample ($start + $stop + @(
+  (New-Row 5157 40 440 10202 $engine)
+  (New-Row 5156 40 440 10202 $engine)
+))
+Check 'conflicting record preserves permission' ($conflict.Verdict -eq 'allowed' -and -not $conflict.Complete -and $conflict.Issues -contains 'record-conflict')
+$damaged = Measure-Sample ($start + $stop + @(
+  (New-Row 5157 40 440 10202 $engine)
+  [pscustomobject]@{Id=5156; RecordId=41; Pid=10202; TimeUtc=$epoch.AddMilliseconds(450)}
+))
+Check 'truncated network record' ($damaged.Issues -contains 'ambiguous-network' -and -not $damaged.Complete -and $damaged.Blocked -eq 1)
+$unmatched = Measure-Sample ($start + $stop + @(
+  (New-Row 4688 81 903 10203 $engine 10202)
+  (New-Row 5156 82 904 10203 $engine)
+))
+Check 'late birth after recorded parent exit' (-not $unmatched.Complete -and $unmatched.Issues -contains 'ambiguous-network')
+$outOfRange = Measure-Sample ($start + $stop + @(
+  (New-Row 5156 99 1001 10202 $engine)
+  (New-Row 5157 13 -1 10202 $engine)
+))
+Check 'bounds exclude unrelated time ranges' ($outOfRange.Complete -and $outOfRange.Activity.Count -eq 0)
+$tooLate = Measure-Sample ($stop + @(
+  (New-Row 4688 50 830 10201 $program 40000)
+  (New-Row 4688 51 850 10202 $engine 10201)
+))
+Check 'launch after close cannot prove coverage' (-not $tooLate.Complete)
+foreach ($invalid in @(0,-1,4294967296)) {
+  $invalidPid = Measure-Sample @($start[0], (New-Row 4688 10 30 $invalid $engine 10201), (New-Row 4689 80 910 $invalid $engine), $stop[1])
+  Check 'invalid owned PID' (-not $invalidPid.Complete)
+}
+$category = Measure-Sample ($start + $stop + @(
+  (New-Row 5156 10 100 10202 $engine)
+  (New-Row 5156 11 101 10202 $engine -Direction '%%14592')
+  (New-Row 5156 12 102 10202 $engine -Protocol '17')
+  (New-Row 5157 13 103 10202 $engine -Protocol '17' -Direction '%%14592')
+  (New-Row 5157 14 104 10202 $engine -Protocol 'private.protocol' -Direction 'private.direction')
+))
+Check 'separate protocol and direction groups' ($category.Activity.Count -eq 5 -and
+  $category.Activity[0].Direction -eq 'outbound' -and $category.Activity[0].Protocol -eq 'TCP' -and
+  $category.Activity[1].Direction -eq 'inbound' -and $category.Activity[2].Protocol -eq 'UDP' -and
+  $category.Activity[3].Kind -eq 'blocked' -and $category.Activity[3].Direction -eq 'inbound' -and
+  $category.Activity[4].Direction -eq 'unknown' -and $category.Activity[4].Protocol -eq 'other')
+$redacted = ConvertTo-Json -InputObject @($late,$ambiguous,$wrong,$mixed,$lost,$damaged,$unmatched,$conflict,$category) -Compress -Depth 6
+Check 'no raw event details' ($redacted -notmatch '1020[1-4]|40000|8098|2026-|synthetic|private|\.exe|\.example|RecordId|TimeUtc|DestPort|ParentPid|RootPath|Leak|%%1459')
+if ($script:failed) { exit 1 }
