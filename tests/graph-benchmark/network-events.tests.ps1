@@ -430,6 +430,38 @@ $outside = New-G6Runtime
 Update-G6Runtime $outside (New-Row 4688 8 19 10208 $browser 40000) $bounds $paths
 Check 'foreign browser does not confirm version' (!$outside.Direct -and !$outside.Live.Count)
 
+$title = 'Rhizomind — Сравнение графа — RHIZOMIND_GRAPH_BENCHMARK'
+$app = [pscustomobject]@{ Id=10201; HasExited=$false; MainModule=@{FileName=$program}
+                          MainWindowHandle=[IntPtr]1; MainWindowTitle='private' }
+$gate = New-G6Window
+Check 'startup form ignored' ((Get-G6WindowStatus $gate $app $bounds $runtime 0) -ceq 'ui-window-title')
+$app.MainWindowTitle = $title
+$null = Get-G6WindowStatus $gate $app $bounds $runtime 1
+$app.MainWindowHandle = [IntPtr]::Zero
+Check 'no handle resets stability' ((Get-G6WindowStatus $gate $app $bounds $runtime 2) -ceq 'ui-window-missing')
+$app.MainWindowHandle = [IntPtr]2
+$null = Get-G6WindowStatus $gate $app $bounds $runtime 3
+$app.MainWindowHandle = [IntPtr]3
+$null = Get-G6WindowStatus $gate $app $bounds $runtime 4
+$null = Get-G6WindowStatus $gate $app $bounds $runtime 4.5
+Check 'three fast ticks not stable' ((Get-G6WindowStatus $gate $app $bounds $runtime 5) -ceq 'ui-window-stability')
+Check 'stable exact graph window' ((Get-G6WindowStatus $gate $app $bounds $runtime 6) -ceq 'ready' -and
+  $gate.Locked -and $gate.Handle -eq [IntPtr]3)
+foreach ($case in @(
+  @('MainWindowHandle',[IntPtr]4,'ui-window-changed'), @('MainWindowHandle',[IntPtr]::Zero,'ui-window-lost'),
+  @('MainWindowTitle',"$title extra",'ui-window-title'), @('MainWindowTitle','private','ui-window-title'),
+  @('Id',10202,'ui-window-owner'), @('MainModule',@{FileName=$other},'ui-window-owner'),
+  @('HasExited',$true,'ui-window-exit')
+)) {
+  $locked = $gate.Clone()
+  $replacement = $app.PSObject.Copy()
+  $replacement.($case[0]) = $case[1]
+  Check 'revoked handle cannot resume or close another form' (
+    (Get-G6WindowStatus $locked $replacement $bounds $runtime 7) -ceq $case[2] -and
+    (Get-G6WindowStatus $locked $app $bounds $runtime 8) -ceq 'ui-window-revoked')
+}
+Check 'closed process generation rejected' ((Get-G6WindowStatus $gate $app $bounds $outside 8) -ceq 'ui-window-owner')
+
 # Только заменённый источник событий UI. Пауза здесь лишь меняет состояние модели.
 Check 'prefer invoke for aria pressed' ((Get-G6Action 'Б · WebGL 2' $true $true 'Off') -ceq 'invoke')
 Check 'toggle only from off' ((Get-G6Action 'Вложение' $false $true 'Off') -ceq 'toggle')

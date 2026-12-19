@@ -424,6 +424,45 @@ function Update-G6Runtime($Runtime, $Event, $Bounds, $Programs) {
     }
 }
 
+function New-G6Window {
+    return @{ Handle=[IntPtr]::Zero; Since=0; Samples=0; Locked=$false; Revoked=$false }
+}
+
+# Tauri показывает окно после проверки движка. До этого MainWindowHandle
+# может относиться к другой форме того же процесса. После привязки смена
+# или потеря окна запрещает и дальнейшие действия, и аварийное закрытие.
+function Get-G6WindowStatus($Gate, $App, $Bounds, $Runtime, [double]$Elapsed) {
+    if ($Gate.Revoked) { return 'ui-window-revoked' }
+    try {
+        if ($App.HasExited) { $reason = 'ui-window-exit' }
+        elseif ($App.Id -ne $Bounds.RootPid -or $Runtime.Live[[long]$App.Id] -ne $Bounds.RootPath -or
+                $App.MainModule.FileName -ne $Bounds.RootPath) { $reason = 'ui-window-owner' }
+        else {
+            $handle = $App.MainWindowHandle
+            if ($handle -isnot [IntPtr] -or $handle -eq [IntPtr]::Zero) {
+                $reason = if ($Gate.Locked) { 'ui-window-lost' } else { 'ui-window-missing' }
+            } elseif ($Gate.Locked -and $handle -ne $Gate.Handle) { $reason = 'ui-window-changed' }
+            elseif (!'Rhizomind — Сравнение графа — RHIZOMIND_GRAPH_BENCHMARK'.Equals($App.MainWindowTitle)) {
+                $reason = 'ui-window-title'
+            } else {
+                if ($Gate.Locked) { return 'ready' }
+                if ($handle -ne $Gate.Handle) {
+                    $Gate.Handle = $handle
+                    $Gate.Since = $Elapsed
+                    $Gate.Samples = 0
+                }
+                $Gate.Samples++
+                if ($Gate.Samples -lt 3 -or $Elapsed - $Gate.Since -lt 2) { return 'ui-window-stability' }
+                $Gate.Locked = $true
+                return 'ready'
+            }
+        }
+    } catch { $reason = 'ui-window-read' }
+    if ($Gate.Locked) { $Gate.Revoked = $true }
+    else { $Gate.Handle = [IntPtr]::Zero }
+    return $reason
+}
+
 function Get-G6Action([string]$Label, [bool]$CanInvoke, [bool]$CanToggle, [string]$Pressed) {
     if ($Label -cin 'Сравнить','Тёмная тема','Светлая тема') {
         if ($CanInvoke) { return 'invoke' }
@@ -640,8 +679,17 @@ function Assert-G6Audit {
 function Invoke-G6Automation($State, $Steps, $Choose) {
     $ErrorActionPreference = 'Stop'
     Set-StrictMode -Version Latest
-    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+    $State.Stage = 'ui-load-base'
+    Add-Type -AssemblyName WindowsBase
+    $State.Stage = 'ui-load-types'
+    Add-Type -AssemblyName UIAutomationTypes
+    $State.Stage = 'ui-load-client'
+    Add-Type -AssemblyName UIAutomationClient
+    $State.Stage = 'ui-scope'
+    $treeScope = [System.Windows.Automation.TreeScope]::Descendants
     $chooseAction = [scriptblock]::Create($Choose)
+    $sequence = [scriptblock]::Create($Steps)
+    $State.Stage = 'ui-root'
     $window = [System.Windows.Automation.AutomationElement]::FromHandle($State.Handle)
     function Assert-G6Owner {
         $current = $window.Current
@@ -650,6 +698,8 @@ function Invoke-G6Automation($State, $Steps, $Choose) {
             !$current.IsEnabled -or $current.BoundingRectangle.Width -le 0 -or
             $current.BoundingRectangle.Height -le 0) { throw 'window' }
     }
+    $State.Stage = 'ui-root-owner'
+    Assert-G6Owner
     $ui = {
         param($Op, $Label)
         if ($Op -eq 'pause') { [Threading.Thread]::Sleep(500); return }
@@ -660,8 +710,9 @@ function Invoke-G6Automation($State, $Steps, $Choose) {
             [System.Windows.Automation.AutomationElement]::NameProperty, $Label)
         $roleCheck = [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type)
-        $match = [System.Windows.Automation.AndCondition]::new($nameCheck,$roleCheck)
-        $found = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,$match)
+        $match = [System.Windows.Automation.AndCondition]::new(
+            [System.Windows.Automation.Condition[]]@($nameCheck,$roleCheck))
+        $found = $window.FindAll($treeScope,$match)
         if (!$found.Count) { return $false }
         if ($found.Count -ne 1) { throw 'ambiguous' }
         $element = $found[0]
@@ -696,7 +747,8 @@ function Invoke-G6Automation($State, $Steps, $Choose) {
         }
         return $true
     }
-    & ([scriptblock]::Create($Steps)) $State $ui
+    $State.Stage = 'ui-sequence'
+    & $sequence $State $ui
 }
 
 function New-G6CompareWorker($State) {
@@ -720,7 +772,9 @@ function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
     if ($Compare) {
         $script:stage = 'ui-prepare'
         if ($control -or $Seconds -ne 255) { throw 'scenario' }
-        $uiState = [hashtable]::Synchronized(@{ Stage='ui-load'; Cancel=$false; Done=$false })
+        $gate = New-G6Window
+        $windowStatus = 'ui-window-startup'
+        $uiState = [hashtable]::Synchronized(@{ Stage='ui-worker'; Cancel=$false; Done=$false })
         $worker = New-G6CompareWorker $uiState
     }
     $arguments = if ($control) { 'webview','rhizomind-flags+lang+pump',[string]$Seconds }
@@ -802,9 +856,12 @@ function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
             $script:stage = 'timeout'
             if ($Compare) {
                 if ($elapsed -gt 575) { throw 'deadline' }
-                if ($worker.Pending -and !$requested -and $app.MainWindowHandle -ne $uiState.Handle) {
-                    $script:stage = 'ui-window'
-                    throw 'window'
+                if ($worker.Pending -and !$requested) {
+                    $windowStatus = Get-G6WindowStatus $gate $app $bounds $runtime $elapsed
+                    if ($windowStatus -cne 'ready') {
+                        $script:stage = $windowStatus
+                        throw 'window'
+                    }
                 }
                 if ($worker.Pending -and !$confirmed) {
                     $script:stage = $uiState.Stage
@@ -818,21 +875,32 @@ function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
             } elseif ($elapsed -gt $Seconds + 110) { throw 'deadline' }
             if ($null -ne $ended) { continue }
             if ($null -eq $ready) {
-                if ($elapsed -gt 30) { throw 'startup' }
-                if ($summary -and $summary.WebViews -ge 2 -and $runtime.Direct -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
-                    $ready = $elapsed
+                if ($elapsed -gt 30) {
+                    if ($Compare) { $script:stage = $windowStatus }
+                    throw 'startup'
+                }
+                if ($summary -and $summary.WebViews -ge 2 -and $runtime.Direct -and
+                    ($Compare -or $app.MainWindowHandle -ne [IntPtr]::Zero)) {
                     if ($Compare) {
+                        $windowStatus = Get-G6WindowStatus $gate $app $bounds $runtime $elapsed
+                        if ($windowStatus -cne 'ready') { continue }
                         $script:stage = 'ui-begin'
-                        $uiState.Handle = $app.MainWindowHandle
+                        $uiState.Handle = $gate.Handle
                         $uiState.Owner = $app.Id
                         $worker.Pending = $worker.Shell.BeginInvoke()
                     }
+                    $ready = $elapsed
                 }
             } elseif (!$control -and !$requested -and
                       (($Compare -and $confirmed -and $elapsed -ge $Seconds) -or
                        (!$Compare -and $elapsed -ge $ready + $Seconds))) {
                 $script:stage = 'close'
                 if ($app.MainModule.FileName -ne $exe) { throw 'identity' }
+                if ($Compare) {
+                    $app.Refresh()
+                    $windowStatus = Get-G6WindowStatus $gate $app $bounds $runtime $elapsed
+                    if ($windowStatus -cne 'ready') { $script:stage = $windowStatus; throw 'window' }
+                }
                 $bounds.CloseUtc = [datetime]::UtcNow
                 $requested = $app.CloseMainWindow()
                 if (!$requested) { throw 'close' }
@@ -881,7 +949,12 @@ function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
                 $worker.Space.Dispose()
             }
         }
-        if (!$requested -and !$app.HasExited -and $app.MainModule.FileName -eq $exe) {
+        $canClose = !$Compare
+        if ($Compare -and !$requested -and $gate.Locked -and !$gate.Revoked) {
+            $app.Refresh()
+            $canClose = (Get-G6WindowStatus $gate $app $bounds $runtime $clock.Elapsed.TotalSeconds) -ceq 'ready'
+        }
+        if ($canClose -and !$requested -and !$app.HasExited -and $app.MainModule.FileName -eq $exe) {
             [void]$app.CloseMainWindow()
             [void]$app.WaitForExit(5000)
         }

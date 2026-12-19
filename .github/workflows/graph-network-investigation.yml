@@ -14,7 +14,7 @@ jobs:
   observe:
     if: >-
       github.repository == 'IvanMarCreator/Rhizomind' &&
-      github.event.before == 'f0cc56560054829b5531b6d1024177131a153c4b'
+      github.event.before == '240fb2d715fb7627ff30ddc1031d0d6131446b41'
     runs-on: windows-latest
     timeout-minutes: 65
     strategy:
@@ -23,7 +23,6 @@ jobs:
         include:
           - { mode: graph, runtime: preinstalled, scenario: compare }
           - { mode: graph, runtime: evergreen, scenario: compare }
-          - { mode: graph, runtime: evergreen, scenario: '' }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
