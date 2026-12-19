@@ -129,6 +129,12 @@ try { . (Join-Path $PSScriptRoot 'observe-network.ps1') -LibraryOnly } catch { W
 $answer = '{"browserPid":10202,"browserExited":true,"dataDirRemoved":true,"inPrivate":true,"dataDir":"private"}'
 $finished = [Threading.Tasks.Task]::FromResult($answer)
 Check 'control confirmed' (@(Get-G6ControlIssues $finished $start 10201 $true).Count -eq 0)
+Check 'required runtime missing from control' ((Get-G6ControlIssues $finished $start 10201 $true -Pinned) -ceq 'control-runtime')
+foreach ($version in '159.0.4402.55','159.0.4402.72','private') {
+  $pinnedTask = [Threading.Tasks.Task]::FromResult($answer.Replace('"dataDir"','"runtime"').Replace('private',$version))
+  $reason = @(Get-G6ControlIssues $pinnedTask $start 10201 $true -Pinned) -join ','
+  Check 'control runtime corroborates process' ($reason -eq $(if ($version -eq '159.0.4402.55') {''} else {'control-runtime'}))
+}
 Check 'control short' ((Get-G6ControlIssues $finished $start 10201 $false) -ceq 'control-duration')
 $delayed = [pscustomobject]@{} | Add-Member ScriptMethod Wait { return $false } -PassThru
 Check 'control output timeout' ((Get-G6ControlIssues $delayed $start 10201 $true) -ceq 'control-output-wait')
@@ -404,6 +410,9 @@ Check 'duplicate profile' (!(Test-G6Profiles $profiles))
 Check 'graph idle plan' ((@(Get-G6RunPlan graph '') -join ',') -ceq '30,300,600')
 Check 'control idle plan' ((@(Get-G6RunPlan control $null) -join ',') -ceq '30,300')
 Check 'compare once' ((@(Get-G6RunPlan graph compare) -join ',') -ceq '255')
+foreach ($mode in 'graph','control') {
+  Check 'matched once' ((@(Get-G6RunPlan $mode matched) -join ',') -ceq '255')
+}
 foreach ($invalid in @(@('control','compare'),@('graph','other'),@('graph','COMPARE'))) {
   $rejected = $false
   try { $null = Get-G6RunPlan $invalid[0] $invalid[1] } catch { $rejected = $true }
@@ -429,6 +438,58 @@ foreach ($invalid in @($old,$engine,'C:\synthetic\1.2.3\msedgewebview2.exe','C:\
 $outside = New-G6Runtime
 Update-G6Runtime $outside (New-Row 4688 8 19 10208 $browser 40000) $bounds $paths
 Check 'foreign browser does not confirm version' (!$outside.Direct -and !$outside.Live.Count)
+
+$required = '159.0.4402.55'
+$base = 'C:\system-x86'
+$image = "$base\Microsoft\EdgeWebView\Application\$required\msedgewebview2.exe"
+$previous = $image.Replace($required,'158.0.4370.61')
+$wrongPlace = $image.Replace($base,'C:\other')
+$installed = @($program,$previous,$image)
+Check 'all versions blocked, required system image present' ((Get-G6RequiredImage $required $base $installed) -ceq $image)
+Check 'unrestricted version experiment preserved' ((Get-G6RequiredImage '' $null @()) -ceq '')
+$rejected = $false
+try { $null = Get-G6RequiredImage '' $base $installed -Matched } catch { $rejected = $true }
+Check 'matched requires pinned version' $rejected
+foreach ($candidate in @($previous,$wrongPlace,$image.Replace($required,'159.0.4402.550'))) {
+  $rejected = $false
+  try { $null = Get-G6RequiredImage $required $base @($program,$candidate) } catch { $rejected = $true }
+  Check 'wrong system image' $rejected
+}
+foreach ($version in '159.0.4402.72','159.0.4402.55 ','158.0.4370.61','*') {
+  $rejected = $false
+  try { $null = Get-G6RequiredImage $version $base $installed } catch { $rejected = $true }
+  Check 'only target lab version' $rejected
+}
+Check 'registry and file agree' (Test-G6VersionStamp $required $required)
+foreach ($version in '158.0.4370.61','159.0.4402.55 ','',$null) {
+  Check 'wrong registry or file stamp' (!(Test-G6VersionStamp $version $required) -and !(Test-G6VersionStamp $required $version))
+}
+foreach ($candidate in $previous,$wrongPlace) {
+  $pinned = New-G6Runtime $image
+  Update-G6Runtime $pinned $start[0] $bounds $installed
+  $rejected = $false
+  try { Update-G6Runtime $pinned (New-Row 4688 22 12 10202 $candidate 10201) $bounds ($installed + $wrongPlace) }
+  catch { $rejected = $true }
+  Check '4688 must confirm required image' ($rejected -and !$pinned.Direct)
+}
+$pinned = New-G6Runtime $image
+Update-G6Runtime $pinned $start[0] $bounds $installed
+Update-G6Runtime $pinned (New-Row 4688 22 12 10202 $image 10201) $bounds $installed
+Update-G6Runtime $pinned (New-Row 4688 23 13 10203 $image 10202) $bounds $installed
+Check 'confirmed actual runtime version' ($pinned.Direct -and $pinned.Version -ceq $required)
+Update-G6Runtime $pinned (New-Row 4689 24 80 10201 $program) $bounds $installed
+Update-G6Runtime $pinned (New-Row 4689 25 90 10202 $image) $bounds $installed
+Check 'remaining child delays tail' (!(Test-G6Tail $pinned 1 13))
+Update-G6Runtime $pinned (New-Row 4689 26 95 10203 $image) $bounds $installed
+Check 'tail starts only after final confirmed exit' (!(Test-G6Tail $pinned 1 14) -and
+  !(Test-G6Tail $pinned 1 23.99) -and (Test-G6Tail $pinned 1 24))
+# Родитель уже снят с учёта, хотя при создании потомка ещё был жив.
+Update-G6Runtime $pinned (New-Row 4688 27 91 10204 $image 10203) $bounds $installed
+Check 'late descendant restarts tail' (!(Test-G6Tail $pinned 1 25))
+Update-G6Runtime $pinned (New-Row 4689 28 109 10204 $image) $bounds $installed
+Check 'late exit after parent is gone restarts tail' (!(Test-G6Tail $pinned 1 33) -and
+  !(Test-G6Tail $pinned 1 42.99) -and (Test-G6Tail $pinned 1 43))
+Check 'missing child evidence prevents completion' (!(Test-G6Tail $outside 1 40) -and !(Test-G6Tail $outside 1 51))
 
 $title = 'Rhizomind — Сравнение графа — RHIZOMIND_GRAPH_BENCHMARK'
 $app = [pscustomobject]@{ Id=10201; HasExited=$false; MainModule=@{FileName=$program}

@@ -1,4 +1,4 @@
-# Однократный опыт Г6. Окна и проверка PowerShell работают на разных машинах GitHub.
+# Однократный контроль Г6 на Windows Server. Не подменяет аудит на Windows 10.
 # Внешняя изоляция всего компьютера этим опытом не проверяется.
 name: Graph WebView2 observation
 on:
@@ -14,31 +14,38 @@ jobs:
   observe:
     if: >-
       github.repository == 'IvanMarCreator/Rhizomind' &&
-      github.event.before == '4b2e523b6e7b4159cf980dab5ae33108fd51065f'
-    runs-on: windows-latest
+      github.event.before == '1d7e551b9ae372a6f439d7e443aca2d63b4fa94d'
+    runs-on: windows-2025-vs2026
     timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { mode: graph, runtime: evergreen, scenario: compare }
+          - { mode: control, runtime: pinned159, scenario: matched }
+          - { mode: graph, runtime: pinned159, scenario: matched }
+          - { mode: graph, runtime: pinned159, scenario: compare }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Проверить разбор событий на искусственных примерах
+      - name: Проверить разбор событий и требования к установщику на искусственных примерах
         shell: pwsh
-        run: ./tests/graph-benchmark/network-events.tests.ps1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./tests/graph-benchmark/network-events.tests.ps1
+          if (!$?) { throw 'events-tests' }
+          ./tests/graph-benchmark/prepare-evergreen.tests.ps1
+          if (!$?) { throw 'installer-tests' }
 
       # Отдельная VM, до сборки и наблюдения. Установщик не поставляется с продуктом.
-      - name: Подготовить системный Evergreen x64 на одноразовой машине
-        if: runner.environment == 'github-hosted' && matrix.runtime == 'evergreen'
+      - name: Подготовить системный WebView2 159.0.4402.55 x64 на одноразовой машине
+        if: runner.environment == 'github-hosted' && matrix.runtime == 'pinned159'
         timeout-minutes: 13
         shell: pwsh
         env:
           RHIZOMIND_NET_EXPERIMENT: G6
-          RHIZOMIND_G6_PREPARE: evergreen
+          RHIZOMIND_G6_PREPARE: pinned159
         run: ./tests/graph-benchmark/prepare-evergreen.ps1
 
       - name: Собрать минимальное окно WebView2 без приложения
@@ -106,11 +113,13 @@ jobs:
           MODE: ${{ matrix.mode }}
           RHIZOMIND_NET_EXPERIMENT: G6
           RHIZOMIND_G6_SCENARIO: ${{ matrix.scenario }}
+          RHIZOMIND_G6_REQUIRED_VERSION: '159.0.4402.55'
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = 'environment'
           try {
             if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or
+                $env:RHIZOMIND_G6_REQUIRED_VERSION -cne '159.0.4402.55' -or
                 $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/codex/graph-04-webview-lab' -or
                 $env:GITHUB_REPOSITORY -ne 'IvanMarCreator/Rhizomind' -or !$IsWindows) { throw }
             $stage = 'host'

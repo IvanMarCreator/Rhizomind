@@ -7,12 +7,57 @@ function Test-G6EvergreenContext($Context) {
         GITHUB_ACTIONS = 'true'; RUNNER_ENVIRONMENT = 'github-hosted'; RUNNER_OS = 'Windows'; RUNNER_ARCH = 'X64'
         GITHUB_REPOSITORY = 'IvanMarCreator/Rhizomind'; GITHUB_EVENT_NAME = 'push'
         GITHUB_REF = 'refs/heads/codex/graph-04-webview-lab'
-        RHIZOMIND_NET_EXPERIMENT = 'G6'; RHIZOMIND_G6_PREPARE = 'evergreen'
+        RHIZOMIND_NET_EXPERIMENT = 'G6'
     }
     foreach ($key in $required.Keys) {
         if (!$required[$key].Equals($Context[$key])) { return $false }
     }
-    return $true
+    $mode = $Context['RHIZOMIND_G6_PREPARE']
+    return 'evergreen'.Equals($mode) -or 'pinned159'.Equals($mode)
+}
+
+# WinGet Microsoft.EdgeWebView2Runtime, x64, Scope: machine (строки 39–43).
+# https://github.com/microsoft/winget-pkgs/blob/aca64548f948e1c5807cd4f8cca00c1e4b563711/manifests/m/Microsoft/EdgeWebView2Runtime/159.0.4402.55/Microsoft.EdgeWebView2Runtime.installer.yaml
+# Длина взята из HTTPS HEAD того же EXE. Каталог обновлений содержит другой пакет.
+function Get-G6EvergreenPin($Mode) {
+    if ('evergreen'.Equals($Mode)) { return $null }
+    if (!'pinned159'.Equals($Mode)) { throw 'mode' }
+    return @{
+        Version = [version]'159.0.4402.55'
+        Url = 'https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/43207df9-e138-4c66-b6d4-73b5f82d6702/MicrosoftEdgeWebView2RuntimeInstallerX64.exe'
+        Length = 295406344L
+        Sha256 = '00E9D4B9A1FC262393234092F4AA5EC565479CAED2801D2DF01634A7429674EB'
+    }
+}
+
+function Test-G6EvergreenResponse($Response, $Pin) {
+    try {
+        $headers = $Response.Content.Headers
+        $length = $headers.ContentLength
+        if ([int]$Response.StatusCode -ne 200 -or $headers.ContentRange -or $headers.ContentEncoding.Count -or
+            $length -lt 64MB -or $length -gt 512MB) { return $false }
+        return $null -eq $Pin -or ($length -eq $Pin.Length -and
+            $headers.ContentType.MediaType -ceq 'application/octet-stream')
+    } catch { return $false }
+}
+
+function Get-G6EvergreenHash([IO.Stream]$Stream, $Pin) {
+    if ($null -ne $Pin -and $Stream.Length -ne $Pin.Length) { throw 'length' }
+    $Stream.Position = 0
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Stream))
+    if ($null -ne $Pin -and $hash -cne $Pin.Sha256) { throw 'digest' }
+    return $hash
+}
+
+function Test-G6EvergreenSourceVersion($Before, $Pin) {
+    return $Before -is [version] -and (Test-G6EvergreenVersion $Before.ToString()) -and
+        ($null -eq $Pin -or $Before -lt $Pin.Version)
+}
+
+function Test-G6EvergreenUpgrade($Before, $After, $Pin) {
+    return (Test-G6EvergreenSourceVersion $Before $Pin) -and $After -is [version] -and
+        (Test-G6EvergreenVersion $After.ToString()) -and $After -gt $Before -and
+        ($null -eq $Pin -or $After -eq $Pin.Version)
 }
 
 function Test-G6EvergreenLocation($Location) {
@@ -128,7 +173,7 @@ function Assert-G6EvergreenDirectory([string]$Path) {
     }
 }
 
-function Get-G6EvergreenVersion([ValidateSet('before','after')][string]$Phase) {
+function Get-G6EvergreenVersion([ValidateSet('before','preinstall','after')][string]$Phase) {
     $script:stage = "$Phase-version"
     # Системная регистрация Evergreen в 32-разрядном представлении HKLM, только чтение.
     $key = 'HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
@@ -159,31 +204,33 @@ function Get-G6EvergreenVersion([ValidateSet('before','after')][string]$Phase) {
     return [version]$version
 }
 
-function Receive-G6Evergreen {
+function Receive-G6Evergreen($Pin) {
     $handler = [Net.Http.HttpClientHandler]::new()
     $handler.AllowAutoRedirect = $false
     $handler.UseCookies = $false
     $handler.CheckCertificateRevocationList = $true
     $client = [Net.Http.HttpClient]::new($handler)
     $client.Timeout = [TimeSpan]::FromMinutes(3)
-    $client.MaxResponseContentBufferSize = 512MB
+    $client.MaxResponseContentBufferSize = if ($null -ne $Pin) { $Pin.Length } else { 512MB }
     try {
-        $start = 'https://go.microsoft.com/fwlink/?linkid=2124701'
-        $first = $client.GetAsync($start, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        if ($null -ne $Pin) {
+            # Для закреплённой сборки переходы и откат к текущей версии запрещены.
+            $url = $Pin.Url
+        } else {
+            $start = 'https://go.microsoft.com/fwlink/?linkid=2124701'
+            $first = $client.GetAsync($start, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            try {
+                if ([int]$first.StatusCode -notin 301,302,303,307,308) { throw 'source' }
+                $redirect = @($first.Headers.GetValues('Location'))
+                if ($redirect.Count -ne 1 -or !(Test-G6EvergreenLocation $redirect[0])) { throw 'location' }
+                $url = $redirect[0]
+            } finally { $first.Dispose() }
+        }
+        $response = $client.GetAsync($url).GetAwaiter().GetResult()
         try {
-            if ([int]$first.StatusCode -notin 301,302,303,307,308) { throw 'source' }
-            $redirect = @($first.Headers.GetValues('Location'))
-            if ($redirect.Count -ne 1 -or !(Test-G6EvergreenLocation $redirect[0])) { throw 'location' }
-        } finally { $first.Dispose() }
-        $response = $client.GetAsync($redirect[0]).GetAwaiter().GetResult()
-        try {
-            $length = $response.Content.Headers.ContentLength
-            if ([int]$response.StatusCode -ne 200 -or $response.Content.Headers.ContentRange -or
-                $response.Content.Headers.ContentEncoding.Count -or $length -lt 64MB -or $length -gt 512MB) {
-                throw 'response'
-            }
+            if (!(Test-G6EvergreenResponse $response $Pin)) { throw 'response' }
             $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-            if ($bytes.Length -ne $length) { throw 'length' }
+            if ($bytes.Length -ne $response.Content.Headers.ContentLength) { throw 'length' }
             return ,$bytes
         } finally { $response.Dispose() }
     } finally { $client.Dispose() }
@@ -208,7 +255,10 @@ function Install-G6Evergreen([string]$Path) {
 $stage = 'before'
 $facts = ''
 try {
+    $pin = Get-G6EvergreenPin $context.RHIZOMIND_G6_PREPARE
     $before = Get-G6EvergreenVersion before
+    $stage = 'source-version'
+    if (!(Test-G6EvergreenSourceVersion $before $pin)) { throw 'version' }
     $stage = 'directory'
     $base = $env:RUNNER_TEMP
     if ($base -notmatch '\A[a-z]:\\a\\_temp\z') { throw 'temp' }
@@ -219,9 +269,11 @@ try {
         Assert-G6EvergreenDirectory $dir
         $path = [IO.Path]::Combine($dir, 'MicrosoftEdgeWebView2RuntimeInstallerX64.exe')
         $stage = 'download'
-        $bytes = Receive-G6Evergreen
+        $bytes = Receive-G6Evergreen $pin
+        $stage = 'digest'
+        $source = [IO.MemoryStream]::new($bytes, $false)
+        try { $hash = Get-G6EvergreenHash $source $pin } finally { $source.Dispose() }
         $stage = 'write'
-        $hash = [Security.Cryptography.SHA256]::HashData($bytes)
         $output = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try {
             try { $output.Write($bytes, 0, $bytes.Length) } finally { $output.Dispose() }
@@ -234,8 +286,7 @@ try {
             if ($item.LinkType -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'link' }
             $lock = [IO.File]::OpenRead($path)
             try {
-                if ([Convert]::ToHexString($hash) -cne
-                    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($lock))) { throw 'hash' }
+                if ((Get-G6EvergreenHash $lock $pin) -cne $hash) { throw 'hash' }
                 $stage = 'signature'
                 if (!(Test-G6EvergreenSignature (Get-AuthenticodeSignature -LiteralPath $path))) { throw 'publisher' }
                 $stage = 'package-info'
@@ -246,6 +297,12 @@ try {
                     $facts = Get-G6EvergreenFacts $info $machine $null $false
                     throw 'package'
                 }
+                if ($null -ne $pin) {
+                    # Evergreen мог обновиться самостоятельно за время загрузки.
+                    $current = Get-G6EvergreenVersion preinstall
+                    $stage = 'source-changed'
+                    if ($current -ne $before -or !(Test-G6EvergreenSourceVersion $current $pin)) { throw 'changed' }
+                }
                 $stage = 'install'
                 Install-G6Evergreen $path
             } finally { $lock.Dispose() }
@@ -255,7 +312,7 @@ try {
     $stage = 'after'
     $after = Get-G6EvergreenVersion after
     $stage = 'no-upgrade'
-    if ($after -le $before) { throw 'unchanged' }
+    if (!(Test-G6EvergreenUpgrade $before $after $pin)) { throw 'version' }
     Write-Output "G6 evergreen: $before -> $after"
 } catch {
     Write-Output "G6 evergreen: failed ($stage)"

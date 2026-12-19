@@ -327,7 +327,7 @@ function Test-G6Pulse($Events, $ChildId, $Creator, $Program, $Bookmark) {
 }
 
 # Контрольное окно возвращает 0 даже при ошибке. Его JSON наружу не передаём.
-function Get-G6ControlIssues($Task, $Events, $RootPid, [bool]$DurationReached) {
+function Get-G6ControlIssues($Task, $Events, $RootPid, [bool]$DurationReached, [switch]$Pinned) {
     if (!$DurationReached) { 'control-duration'; return }
     try {
         if (!$Task.Wait(5000)) { 'control-output-wait'; return }
@@ -338,6 +338,7 @@ function Get-G6ControlIssues($Task, $Events, $RootPid, [bool]$DurationReached) {
     } catch { 'control-json'; return }
     if ($data -isnot [Collections.IDictionary]) { 'control-json'; return }
     if ($data.Contains('error')) { 'control-error'; return }
+    if ($Pinned -and !'159.0.4402.55'.Equals($data['runtime'])) { 'control-runtime' }
     foreach ($key in 'browserExited','dataDirRemoved','inPrivate') {
         if ($data[$key] -isnot [bool] -or !$data[$key]) { "control-$key" }
     }
@@ -387,6 +388,7 @@ function Get-G6PartialObservation($Summary) {
 }
 
 function Get-G6RunPlan([string]$Mode, [string]$Scenario) {
+    if ($Mode -cin 'graph','control' -and $Scenario -ceq 'matched') { return 255 }
     if ($Mode -ceq 'graph' -and $Scenario -ceq 'compare') { return 255 }
     if ($Scenario) { throw 'scenario' }
     if ($Mode -ceq 'graph') { return 30,300,600 }
@@ -394,16 +396,47 @@ function Get-G6RunPlan([string]$Mode, [string]$Scenario) {
     throw 'mode'
 }
 
-function New-G6Runtime {
-    return @{ Live=@{}; RootSeen=$false; Direct=$false; Version=''; Image='' }
+function Get-G6RequiredImage([string]$Requested, [string]$Base, $Programs, [switch]$Matched) {
+    if (!$Requested -and !$Matched) { return '' }
+    if (!'159.0.4402.55'.Equals($Requested) -or $Base -notmatch '\A[a-z]:\\[^:]+\z') { throw 'version' }
+    $image = "$Base\Microsoft\EdgeWebView\Application\$Requested\msedgewebview2.exe"
+    if ($Programs -isnot [array] -or @($Programs | Where-Object {
+        $image.Equals($_, [StringComparison]::OrdinalIgnoreCase)
+    }).Count -ne 1) { throw 'image' }
+    return $image
+}
+
+function Test-G6VersionStamp($Registration, $FileVersion) {
+    return '159.0.4402.55'.Equals($Registration) -and '159.0.4402.55'.Equals($FileVersion)
+}
+
+function New-G6Runtime([string]$RequiredImage = '') {
+    return @{ Live=@{}; RootSeen=$false; Direct=$false; Version=''; Image=''
+              RequiredImage=$RequiredImage; TailStart=$null }
+}
+
+# Десять секунд после получения последнего 4689 и завершения EXE.
+# Поздно доставленный выход не сокращает это время.
+function Test-G6Tail($Runtime, $Ended, [double]$Elapsed) {
+    if ($null -eq $Ended -or !$Runtime.RootSeen -or !$Runtime.Direct -or $Runtime.Live.Count) {
+        $Runtime.TailStart = $null
+        return $false
+    }
+    if ($null -eq $Runtime.TailStart) { $Runtime.TailStart = $Elapsed }
+    return $Elapsed - $Runtime.TailStart -ge 10
 }
 
 # Только поколения, увиденные в текущем опыте, начиная с запуска самого EXE.
 function Update-G6Runtime($Runtime, $Event, $Bounds, $Programs) {
     if ($Event.Id -notin 4688,4689 -or $Event.TimeUtc -lt $Bounds.StartUtc) { return }
+    # При поздней доставке родитель уже может отсутствовать в Live. Принадлежность
+    # по времени уточнит Get-NetworkSummary, а хвост отсчитываем консервативно.
+    if ($Event.Image -in $Programs) { $Runtime.TailStart = $null }
     $key = [long]$Event.Pid
     if ($Event.Id -eq 4689) {
-        $Runtime.Live.Remove($key)
+        if ($Runtime.Live[$key] -eq $Event.Image) {
+            $Runtime.Live.Remove($key)
+        }
         return
     }
     if ($Runtime.Live.ContainsKey($key)) { throw 'generation' }
@@ -414,6 +447,7 @@ function Update-G6Runtime($Runtime, $Event, $Bounds, $Programs) {
     }
     if ($Event.Image -notlike '*\msedgewebview2.exe') { return }
     if ($Event.Image -notin $Programs -or
+        ($Runtime.RequiredImage -and !$Runtime.RequiredImage.Equals($Event.Image, [StringComparison]::OrdinalIgnoreCase)) -or
         $Event.Image -notmatch '\A[a-z]:\\.+\\([0-9]+(?:\.[0-9]+){3})\\msedgewebview2\.exe\z' -or
         ($Runtime.Image -and $Runtime.Image -ne $Event.Image)) { throw 'runtime' }
     $Runtime.Image = $Event.Image
@@ -533,7 +567,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $WarningPreference = $VerbosePreference = $ProgressPreference = 'SilentlyContinue'
 
-function Assert-G6Block([switch]$Retry) {
+function Assert-G6Block([switch]$Retry, [string]$RequiredImage = '') {
     $script:stage = 'runtimes'
     $runtimes = @(
         foreach ($base in @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $env:LOCALAPPDATA)) {
@@ -552,6 +586,17 @@ function Assert-G6Block([switch]$Retry) {
     )
     $script:stage = 'programs'
     if (!(Test-G6Programs $programs $exe $runtimes)) { throw 'list' }
+    if ($RequiredImage) {
+        # Сверяем весь список выше и сохраняем блокировки прежних версий.
+        $script:stage = 'runtime-required'
+        if ($RequiredImage -notin $runtimes) { throw 'image' }
+        $key = 'HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+        $script:stage = 'runtime-registration'
+        $registered = [Microsoft.Win32.Registry]::GetValue($key, 'pv', $null)
+        $script:stage = 'runtime-stamp'
+        $fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($RequiredImage).FileVersion
+        if (!(Test-G6VersionStamp $registered $fileVersion)) { throw 'version' }
+    }
     $script:stage = 'active-profiles'
     $active = @(Get-G6ActiveProfiles)
     if (!(Test-G6ActiveClaim $claimedProfiles $active)) { throw 'active' }
@@ -602,7 +647,7 @@ function Assert-G6Block([switch]$Retry) {
         # Только при начальной установке допускаем задержку применения.
         # Повторная проверка заново читает все профили, правила и фильтры.
         Start-Sleep -Seconds 2
-        Assert-G6Block
+        Assert-G6Block -RequiredImage $RequiredImage
     }
 }
 
@@ -763,11 +808,12 @@ function New-G6CompareWorker($State) {
     return @{ Space=$space; Shell=$shell; Pending=$null }
 }
 
-function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
+function Invoke-G6Sample([int]$Seconds, [switch]$Compare, [switch]$Matched, [string]$RequiredImage = '') {
     $script:stage = 'block'
-    Assert-G6Block
+    if ($Matched -and ($Compare -or !$RequiredImage -or $Seconds -ne 255)) { throw 'scenario' }
+    Assert-G6Block -RequiredImage $RequiredImage
     $control = $Mode -eq 'control'
-    $runtime = New-G6Runtime
+    $runtime = New-G6Runtime $RequiredImage
     $confirmed = $false
     if ($Compare) {
         $script:stage = 'ui-prepare'
@@ -828,7 +874,7 @@ function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
             if ($app.HasExited -and $null -eq $ended) {
                 $ended = $elapsed
             }
-            $final = $null -ne $ended -and $elapsed -ge $ended + 10
+            $final = Test-G6Tail $runtime $ended $elapsed
             # Ждём отложенные 4689. До конца хвоста отсутствие выхода ещё не ошибка.
             if ($final) { $bounds.ExitUtc = $app.ExitTime.ToUniversalTime() }
             if ($check -or $final) {
@@ -854,6 +900,7 @@ function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
             }
             if ($final) { break }
             $script:stage = 'timeout'
+            if ($null -ne $ended) { $script:stage = 'tail-incomplete' }
             if ($Compare) {
                 if ($elapsed -gt 575) { throw 'deadline' }
                 if ($worker.Pending -and !$requested) {
@@ -893,7 +940,8 @@ function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
                 }
             } elseif (!$control -and !$requested -and
                       (($Compare -and $confirmed -and $elapsed -ge $Seconds) -or
-                       (!$Compare -and $elapsed -ge $ready + $Seconds))) {
+                       ($Matched -and $elapsed -ge $Seconds) -or
+                       (!$Matched -and !$Compare -and $elapsed -ge $ready + $Seconds))) {
                 $script:stage = 'close'
                 if ($app.MainModule.FileName -ne $exe) { throw 'identity' }
                 if ($Compare) {
@@ -912,17 +960,20 @@ function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
             if (!$summary.Complete -or $null -eq $ready -or (!$control -and !$requested) -or
                 ($Compare -and !$confirmed) -or $app.ExitCode -ne 0) { throw 'exit' }
             $script:stage = 'runtime-version'
-            if (!$runtime.Direct -or !$runtime.Version) { throw 'version' }
+            if (!$runtime.Direct -or !$runtime.Version -or
+                ($RequiredImage -and !$RequiredImage.Equals($runtime.Image, [StringComparison]::OrdinalIgnoreCase))) {
+                throw 'version'
+            }
             if ($control) {
                 $script:stage = 'control-result'
-                $issues = @(Get-G6ControlIssues $child.Result $events $app.Id ($bounds.ExitUtc -ge $bounds.CloseUtc))
+                $issues = @(Get-G6ControlIssues $child.Result $events $app.Id ($bounds.ExitUtc -ge $bounds.CloseUtc) -Pinned:([bool]$RequiredImage))
                 if ($issues.Count) {
                     $script:stage = $issues -join ','
                     throw 'probe'
                 }
             }
             $script:stage = 'block'
-            Assert-G6Block
+            Assert-G6Block -RequiredImage $RequiredImage
             $checked = $true
         } finally {
             $report = Get-G6Observation $summary $bounds $Seconds $control $checked
@@ -933,8 +984,9 @@ function Invoke-G6Sample([int]$Seconds, [switch]$Compare) {
         }
         return $summary.Blocked
     } catch {
-        if ($Compare -and !$reported -and $summary -and ($script:stage -like 'ui-*' -or $script:stage -eq 'timeout')) {
-            $uiState.Cancel = $true
+        if (!$reported -and $summary -and ($script:stage -in 'runtime-identity','tail-incomplete','timeout' -or
+            ($Compare -and $script:stage -like 'ui-*'))) {
+            if ($Compare) { $uiState.Cancel = $true }
             Write-Host (ConvertTo-Json -Compress -InputObject (Get-G6PartialObservation $summary))
         }
         throw
@@ -981,7 +1033,14 @@ try {
     $programs = ConvertFrom-Json -InputObject $env:RHIZOMIND_BLOCKED_PROGRAMS -NoEnumerate
     $stage = 'profile-list'
     $claimedProfiles = ConvertFrom-Json -InputObject $env:RHIZOMIND_ACTIVE_PROFILES -NoEnumerate
-    Assert-G6Block -Retry
+    $stage = 'scenario'
+    $scenario = $env:RHIZOMIND_G6_SCENARIO
+    $durations = @(Get-G6RunPlan $Mode $scenario)
+    $matched = $scenario -ceq 'matched'
+    $stage = 'required-version'
+    $baseX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+    $requiredImage = Get-G6RequiredImage $env:RHIZOMIND_G6_REQUIRED_VERSION $baseX86 $programs -Matched:$matched
+    Assert-G6Block -Retry -RequiredImage $requiredImage
     # WFP указывает устройство, а 4688 — букву тома. Сопоставляем только проверенные диски.
     $stage = 'volume'
     Add-Type -Namespace G6 -Name Volume -MemberDefinition @'
@@ -1008,10 +1067,10 @@ public static extern uint QueryDosDevice(string drive, System.Text.StringBuilder
     }
     $stage = 'audit'
     Assert-G6Audit
-    $scenario = $env:RHIZOMIND_G6_SCENARIO
-    $durations = @(Get-G6RunPlan $Mode $scenario)
     $total = 0
-    foreach ($seconds in $durations) { $total += Invoke-G6Sample $seconds -Compare:($scenario -ceq 'compare') }
+    foreach ($seconds in $durations) {
+        $total += Invoke-G6Sample $seconds -Compare:($scenario -ceq 'compare') -Matched:$matched -RequiredImage $requiredImage
+    }
     if ($total) { exit 1 }
     exit 0
 } catch {
